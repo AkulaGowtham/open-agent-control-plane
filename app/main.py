@@ -10,7 +10,13 @@ from prometheus_client import Counter, Histogram
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.auth import RateLimiter
-from app.config import configure_logging, get_settings, tenant_id_ctx, trace_id_ctx
+from app.config import (
+    configure_logging,
+    enforce_dev_jwt_gate,
+    get_settings,
+    tenant_id_ctx,
+    trace_id_ctx,
+)
 from app.models import Base
 from app.opa_client import OPAClient
 from app.routes import router
@@ -32,6 +38,7 @@ def create_app() -> FastAPI:
     """Build and configure the FastAPI application instance."""
     settings = get_settings()
     logger = configure_logging(settings.log_level)
+    enforce_dev_jwt_gate(settings)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):

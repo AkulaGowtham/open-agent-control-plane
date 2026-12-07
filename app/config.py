@@ -2,10 +2,12 @@
 
 import json
 import logging
+import sys
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import lru_cache
 
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 trace_id_ctx: ContextVar[str] = ContextVar("trace_id", default="-")
@@ -18,7 +20,14 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_name: str = "open-agent-control-plane"
-    app_env: str = "development"
+    app_env: str = Field(
+        default="development",
+        validation_alias=AliasChoices("ENV", "APP_ENV", "app_env"),
+    )
+    allow_dev_jwt: bool | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ALLOW_DEV_JWT", "allow_dev_jwt"),
+    )
     log_level: str = "INFO"
     database_url: str = "sqlite+aiosqlite:///./control_plane.db"
     auto_create_tables: bool = True
@@ -59,6 +68,24 @@ def configure_logging(level: str = "INFO") -> logging.Logger:
         logger.addHandler(handler)
     logger.propagate = False
     return logger
+
+
+def is_dev_jwt_enabled(settings: Settings) -> bool:
+    """Return True only when dev-JWT minting is permitted for the current environment."""
+    if settings.app_env.strip().lower() == "production":
+        return False
+    return settings.allow_dev_jwt is not False
+
+
+def enforce_dev_jwt_gate(settings: Settings) -> None:
+    """Abort startup loudly if production mode tries to enable the dev-JWT endpoint."""
+    if settings.app_env.strip().lower() == "production" and settings.allow_dev_jwt is True:
+        sys.stderr.write(
+            "FATAL: ENV=production cannot be combined with ALLOW_DEV_JWT=true; "
+            "refusing to start with dev JWT minting enabled.\n"
+        )
+        sys.stderr.flush()
+        sys.exit(1)
 
 
 @lru_cache

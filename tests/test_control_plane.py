@@ -645,3 +645,45 @@ async def test_agent_security_eval_harness():
     report = await run_security_eval(base_url=None)
     assert report["all_passed"] is True
     assert report["passed"] == 8
+
+
+def test_production_env_refuses_allow_dev_jwt_at_startup():
+    env = {
+        **os.environ,
+        "ENV": "production",
+        "APP_ENV": "production",
+        "ALLOW_DEV_JWT": "true",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", "import app.main"],
+        check=False,
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 1
+    assert "ENV=production" in proc.stderr
+    assert "ALLOW_DEV_JWT=true" in proc.stderr
+
+
+@pytest.mark.asyncio
+async def test_production_env_allows_startup_without_dev_jwt_and_blocks_token_mint(monkeypatch):
+    monkeypatch.setenv("ENV", "production")
+    monkeypatch.setenv("ALLOW_DEV_JWT", "false")
+    get_settings.cache_clear()
+    try:
+        prod_app = create_app()
+        transport = httpx.ASGITransport(app=prod_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            resp = await ac.post(
+                "/v1/auth/token",
+                json={"subject": "dev", "tenant_id": "tenant-a", "role": "admin"},
+                headers={"X-Bootstrap-Secret": get_settings().bootstrap_admin_secret},
+            )
+            assert resp.status_code == 403
+    finally:
+        monkeypatch.delenv("ENV", raising=False)
+        monkeypatch.delenv("ALLOW_DEV_JWT", raising=False)
+        get_settings.cache_clear()

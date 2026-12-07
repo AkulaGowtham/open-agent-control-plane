@@ -27,7 +27,7 @@ from app.auth import (
     require_roles,
     verify_bootstrap_secret,
 )
-from app.config import get_settings
+from app.config import get_settings, is_dev_jwt_enabled
 from app.opa_client import ControlPlaneService, OPAClient
 from app.schemas import (
     AgentCreate,
@@ -133,6 +133,11 @@ async def issue_token(
 ) -> TokenIssueResponse:
     """Issue a signed JWT bound to tenant_id and RBAC role (requires bootstrap admin secret)."""
     settings = get_settings()
+    if not is_dev_jwt_enabled(settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Dev JWT minting is disabled in production or when ALLOW_DEV_JWT=false",
+        )
     verify_bootstrap_secret(x_bootstrap_secret, settings)
     token, expires_in = create_access_token(
         subject=payload.subject,
