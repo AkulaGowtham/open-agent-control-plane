@@ -28,6 +28,10 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("ALLOW_DEV_JWT", "allow_dev_jwt"),
     )
+    shadow_mode: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("SHADOW_MODE", "shadow_mode"),
+    )
     log_level: str = "INFO"
     database_url: str = "sqlite+aiosqlite:///./control_plane.db"
     auto_create_tables: bool = True

@@ -716,3 +716,44 @@ async def test_50_concurrent_audit_appends_maintain_hash_chain(client):
     body = verify.json()
     assert body["checked_entries"] == 50
     assert body["valid"] is True, f"Audit chain forked: {body}"
+
+
+@pytest.mark.asyncio
+async def test_shadow_mode_logs_would_deny_without_blocking(client, monkeypatch):
+    ac, _, _ = client
+    agent_id = await _register_agent(ac, "tenant-shadow", ["math_eval"])
+    headers = _auth_headers("tenant-shadow", role="agent_runner")
+
+    monkeypatch.setenv("SHADOW_MODE", "true")
+    get_settings.cache_clear()
+    try:
+        unlisted_resp = await ac.post(
+            "/v1/tools/execute",
+            json={
+                "agent_id": agent_id,
+                "tenant_id": "tenant-shadow",
+                "tool_name": "deploy_release",
+                "arguments": {"version": "v0.1-canary"},
+            },
+            headers=headers,
+        )
+        assert unlisted_resp.status_code == 200
+        body = unlisted_resp.json()
+        assert body["status"] == "executed"
+        assert body["decision"] == "shadow_allow"
+        assert body["reason"] == "shadow:denied:tool_not_in_allowed_tools"
+
+        logs = (await ac.get("/v1/audit-logs", headers=headers)).json()
+        assert logs[0]["decision"] == "shadow_allow"
+        assert logs[0]["reason"] == "shadow:denied:tool_not_in_allowed_tools"
+
+        verify = (await ac.get("/v1/audit-logs/verify", headers=headers)).json()
+        assert verify["valid"] is True
+
+        policy_info = await ac.get("/v1/policies/agent_authz")
+        assert policy_info.status_code == 200
+        assert policy_info.json()["shadow_mode"] is True
+        assert "default allow := false" in policy_info.json()["rego"]
+    finally:
+        monkeypatch.delenv("SHADOW_MODE", raising=False)
+        get_settings.cache_clear()

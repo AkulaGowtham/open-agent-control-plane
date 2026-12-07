@@ -156,9 +156,10 @@ def _hash_arguments(arguments: dict[str, Any]) -> str:
 class ControlPlaneService:
     """Business logic for auth keys, dynamic tools, agents, OPA evaluation, HITL, and audit trails."""
 
-    def __init__(self, db: AsyncSession, opa_client: OPAClient) -> None:
+    def __init__(self, db: AsyncSession, opa_client: OPAClient, *, shadow_mode: bool = False) -> None:
         self.db = db
         self.opa_client = opa_client
+        self.shadow_mode = shadow_mode
 
     async def create_api_key(self, payload: ApiKeyCreateRequest) -> tuple[ApiKey, str]:
         """Mint a new tenant-scoped API key (returns ORM model and one-time plaintext secret)."""
@@ -466,71 +467,90 @@ class ControlPlaneService:
         }
         opa_decision = await self.opa_client.evaluate(opa_input)
 
-        if opa_decision.require_approval:
-            async with self._serialized_audit_tx(payload.tenant_id):
-                pending = ApprovalRequest(
-                    agent_id=payload.agent_id,
-                    tenant_id=payload.tenant_id,
-                    tool_name=payload.tool_name,
-                    arguments=payload.arguments,
-                    arguments_hash=incoming_args_hash,
-                    risk_level=risk_level,
-                    status="pending_approval",
-                    reason=opa_decision.reason,
-                )
-                self.db.add(pending)
-                await self.db.flush()
-                await self._record_audit(
-                    trace_id=trace_id,
-                    agent_id=payload.agent_id,
-                    tenant_id=payload.tenant_id,
-                    actor=principal.subject,
-                    tool_name=payload.tool_name,
-                    risk_level=risk_level,
-                    decision="pending_approval",
-                    reason=opa_decision.reason,
-                )
-                body = ToolExecuteResponse(
-                    status="pending_approval",
-                    trace_id=trace_id,
-                    decision="pending_approval",
-                    reason=opa_decision.reason,
-                    approval_id=pending.id,
-                ).model_dump()
-                await self._save_idempotency(
-                    tenant_id=payload.tenant_id,
-                    idempotency_key=idempotency_key,
-                    request_hash=request_hash,
-                    status_code=status.HTTP_202_ACCEPTED,
-                    response_body=body,
-                )
-                await self.db.commit()
-            return status.HTTP_202_ACCEPTED, body
-
-        if not opa_decision.allow:
-            async with self._serialized_audit_tx(payload.tenant_id):
-                await self._record_audit(
-                    trace_id=trace_id,
-                    agent_id=payload.agent_id,
-                    tenant_id=payload.tenant_id,
-                    actor=principal.subject,
-                    tool_name=payload.tool_name,
-                    risk_level=risk_level,
-                    decision="denied",
-                    reason=opa_decision.reason,
-                )
-                await self._save_idempotency(
-                    tenant_id=payload.tenant_id,
-                    idempotency_key=idempotency_key,
-                    request_hash=request_hash,
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    response_body={"detail": f"Tool execution denied: {opa_decision.reason}"},
-                )
-                await self.db.commit()
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Tool execution denied: {opa_decision.reason}",
+        audit_decision = "allowed"
+        audit_reason = opa_decision.reason
+        if self.shadow_mode and (opa_decision.require_approval or not opa_decision.allow):
+            would_decision = "pending_approval" if opa_decision.require_approval else "denied"
+            logger.warning(
+                "shadow_mode_would_deny",
+                extra={
+                    "extra_fields": {
+                        "agent_id": payload.agent_id,
+                        "tenant_id": payload.tenant_id,
+                        "tool_name": payload.tool_name,
+                        "would_decision": would_decision,
+                        "reason": opa_decision.reason,
+                    }
+                },
             )
+            audit_decision = "shadow_allow"
+            audit_reason = f"shadow:{would_decision}:{opa_decision.reason}"
+        else:
+            if opa_decision.require_approval:
+                async with self._serialized_audit_tx(payload.tenant_id):
+                    pending = ApprovalRequest(
+                        agent_id=payload.agent_id,
+                        tenant_id=payload.tenant_id,
+                        tool_name=payload.tool_name,
+                        arguments=payload.arguments,
+                        arguments_hash=incoming_args_hash,
+                        risk_level=risk_level,
+                        status="pending_approval",
+                        reason=opa_decision.reason,
+                    )
+                    self.db.add(pending)
+                    await self.db.flush()
+                    await self._record_audit(
+                        trace_id=trace_id,
+                        agent_id=payload.agent_id,
+                        tenant_id=payload.tenant_id,
+                        actor=principal.subject,
+                        tool_name=payload.tool_name,
+                        risk_level=risk_level,
+                        decision="pending_approval",
+                        reason=opa_decision.reason,
+                    )
+                    body = ToolExecuteResponse(
+                        status="pending_approval",
+                        trace_id=trace_id,
+                        decision="pending_approval",
+                        reason=opa_decision.reason,
+                        approval_id=pending.id,
+                    ).model_dump()
+                    await self._save_idempotency(
+                        tenant_id=payload.tenant_id,
+                        idempotency_key=idempotency_key,
+                        request_hash=request_hash,
+                        status_code=status.HTTP_202_ACCEPTED,
+                        response_body=body,
+                    )
+                    await self.db.commit()
+                return status.HTTP_202_ACCEPTED, body
+
+            if not opa_decision.allow:
+                async with self._serialized_audit_tx(payload.tenant_id):
+                    await self._record_audit(
+                        trace_id=trace_id,
+                        agent_id=payload.agent_id,
+                        tenant_id=payload.tenant_id,
+                        actor=principal.subject,
+                        tool_name=payload.tool_name,
+                        risk_level=risk_level,
+                        decision="denied",
+                        reason=opa_decision.reason,
+                    )
+                    await self._save_idempotency(
+                        tenant_id=payload.tenant_id,
+                        idempotency_key=idempotency_key,
+                        request_hash=request_hash,
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        response_body={"detail": f"Tool execution denied: {opa_decision.reason}"},
+                    )
+                    await self.db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Tool execution denied: {opa_decision.reason}",
+                )
 
         output = await execute_sandboxed_tool(payload.tool_name, payload.arguments, timeout_seconds=timeout_seconds)
         async with self._serialized_audit_tx(payload.tenant_id):
@@ -550,14 +570,14 @@ class ControlPlaneService:
                 actor=principal.subject,
                 tool_name=payload.tool_name,
                 risk_level=risk_level,
-                decision="allowed",
-                reason=opa_decision.reason,
+                decision=audit_decision,
+                reason=audit_reason,
             )
             body = ToolExecuteResponse(
                 status="executed",
                 trace_id=trace_id,
-                decision="allowed",
-                reason=opa_decision.reason,
+                decision=audit_decision,
+                reason=audit_reason,
                 approval_id=payload.approval_id,
                 output=output,
             ).model_dump()

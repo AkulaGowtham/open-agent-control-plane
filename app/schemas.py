@@ -23,6 +23,7 @@ class ReadinessResponse(BaseModel):
     database: Literal["ok", "error"]
     opa: Literal["ok", "error"]
     redis: Literal["ok", "disabled", "error"]
+    shadow_mode: bool = False
 
 
 class TokenIssueRequest(BaseModel):
@@ -125,7 +126,7 @@ class ToolExecuteResponse(BaseModel):
 
     status: Literal["executed", "pending_approval"]
     trace_id: str
-    decision: Literal["allowed", "pending_approval"]
+    decision: Literal["allowed", "pending_approval", "shadow_allow"]
     reason: str
     approval_id: str | None = None
     output: dict[str, Any] | None = None

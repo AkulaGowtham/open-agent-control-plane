@@ -49,6 +49,7 @@ from app.schemas import (
 
 router = APIRouter()
 STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
+REGO_POLICY_PATH = Path(__file__).resolve().parents[1] / "policies" / "agent_authz.rego"
 
 
 @router.get("/", response_class=HTMLResponse, include_in_schema=False)
@@ -73,7 +74,7 @@ def get_service(
     opa_client: Annotated[OPAClient, Depends(get_opa_client)],
 ) -> ControlPlaneService:
     """Build per-request ControlPlaneService."""
-    return ControlPlaneService(db=db, opa_client=opa_client)
+    return ControlPlaneService(db=db, opa_client=opa_client, shadow_mode=get_settings().shadow_mode)
 
 
 @router.get("/health", response_model=HealthResponse, tags=["system"])
@@ -113,11 +114,23 @@ async def readiness(
         database=db_status,
         opa=opa_status,
         redis=redis_status,
+        shadow_mode=get_settings().shadow_mode,
     ).model_dump()
     return JSONResponse(
         status_code=status.HTTP_200_OK if all_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
         content=body,
     )
+
+
+@router.get("/v1/policies/agent_authz", tags=["policy"])
+async def inspect_agent_authz_policy() -> dict[str, object]:
+    """Return active Rego policy source and shadow-mode status for the console inspector."""
+    rego_source = REGO_POLICY_PATH.read_text(encoding="utf-8") if REGO_POLICY_PATH.exists() else ""
+    return {
+        "policy_name": "agent.authz",
+        "shadow_mode": get_settings().shadow_mode,
+        "rego": rego_source,
+    }
 
 
 @router.get("/metrics", tags=["system"])
