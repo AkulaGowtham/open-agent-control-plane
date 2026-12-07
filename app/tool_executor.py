@@ -149,10 +149,10 @@ def validate_and_cap_readonly_sql(sql: str, max_limit: int = 100) -> str:
     try:
         statements = sqlglot.parse(sql)
     except sqlglot.errors.ParseError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Invalid SQL: {exc}") from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Invalid SQL: {exc}") from exc
 
     if len(statements) != 1 or statements[0] is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Exactly one SQL statement allowed")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Exactly one SQL statement allowed")
 
     stmt = statements[0]
     if not isinstance(stmt, exp.Select):
@@ -187,7 +187,7 @@ def validate_public_http_url(url: str) -> str:
     """Reject non-HTTP(S) schemes and private/loopback/link-local SSRF targets."""
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid HTTP(S) URL")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid HTTP(S) URL")
 
     hostname = parsed.hostname.lower()
     if hostname in {"localhost", "metadata.google.internal"}:
@@ -196,7 +196,7 @@ def validate_public_http_url(url: str) -> str:
     try:
         addr_infos = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
     except socket.gaierror as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Unresolvable host: {exc}") from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Unresolvable host: {exc}") from exc
 
     for info in addr_infos:
         ip = ipaddress.ip_address(info[4][0])
@@ -214,7 +214,7 @@ def validate_tool_arguments(tool_def: ToolDefinition | None, arguments: dict[str
         jsonschema.validate(instance=arguments, schema=tool_def.input_schema)
     except jsonschema.ValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Invalid tool arguments for '{tool_def.name}': {exc.message}",
         ) from exc
 
@@ -239,7 +239,7 @@ async def execute_sandboxed_tool(tool_name: str, arguments: dict[str, Any], time
             try:
                 value = safe_math_eval(str(arguments["expression"]))
             except (ValueError, ZeroDivisionError, SyntaxError) as exc:
-                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
             return {"tool": tool_name, "value": value}
 
         if tool_name == "sql_readonly_query":

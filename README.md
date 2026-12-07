@@ -1,12 +1,16 @@
 # Open Agent Control Plane
 
-A production-grade multi-tenant authorization, Human-in-the-Loop (HITL) approval, sandboxed tool execution, and tamper-evident audit control plane for AI agents built with **FastAPI**, **PostgreSQL**, **Redis**, **Alembic**, and **Open Policy Agent (OPA / Rego)**.
+[![CI](https://github.com/AkulaGowtham/open-agent-control-plane/actions/workflows/ci.yml/badge.svg)](https://github.com/AkulaGowtham/open-agent-control-plane/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](pyproject.toml)
+
+A production-grade, open-source multi-tenant authorization, Human-in-the-Loop (HITL) approval, sandboxed tool execution, and tamper-evident audit control plane for AI agents built with **FastAPI**, **PostgreSQL**, **Redis**, **Alembic**, and **Open Policy Agent (OPA / Rego)**.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Caller["AI Agent / Operator"] -->|"JWT Bearer or X-API-Key\nPOST /v1/tools/execute"| API["FastAPI Gateway\n(Auth + RBAC + RateLimiter)"]
+    Caller["AI Agent / oacp_sdk"] -->|"JWT Bearer or X-API-Key\nPOST /v1/tools/execute"| API["FastAPI Gateway\n(Auth + RBAC + RateLimiter)"]
     API -->|"Per-Tenant Rate Limit"| Redis[("Redis")]
     API -->|"Schema + Agent + Audit Chain"| PG[("PostgreSQL\n(Alembic Migrations)")]
     API -->|"Evaluate Policy Input"| OPA["OPA Server\npolicies/agent_authz.rego"]
@@ -22,7 +26,7 @@ flowchart LR
 - **Defense-in-Depth Policy Engine ([agent_authz.rego](policies/agent_authz.rego), [agent_authz_test.rego](policies/agent_authz_test.rego)):** Default-deny Rego policy enforcing `principal.tenant_id == request.tenant_id == agent.tenant_id`, `tool.is_enabled`, `allowed_tools`, and HITL escalation for high-risk tools, verified via native `opa test`.
 - **Sandboxed Real Tool Executors ([tool_executor.py](app/tool_executor.py)):** Dynamic DB-backed tool registry with `jsonschema` input validation, `asyncio.wait_for` timeouts, `sqlglot` read-only SQL enforcement (`LIMIT <= 100`, DDL/DML blocked), SSRF IP blocking on `http_fetch`, and AST-safe `math_eval`.
 - **Tamper-Evident Hash-Chained Audit Logs ([opa_client.py](app/opa_client.py)):** Every policy decision appends a SHA-256 hash-chained row (`prev_hash` + `entry_hash`) verifiable via `GET /v1/audit-logs/verify`.
-- **Migrations, Probes & CI ([alembic/](alembic), [ci.yml](.github/workflows/ci.yml)):** Async Alembic migrations, `/ready` dependency probe, `/metrics` Prometheus endpoint, and GitHub Actions CI running `ruff`, `opa test`, `alembic upgrade head`, and live PostgreSQL/OPA/Redis tests.
+- **Python Client SDK (`oacp_sdk`) & Example ([oacp_sdk/client.py](oacp_sdk/client.py), [examples/quickstart_agent.py](examples/quickstart_agent.py)):** Installable async SDK for LangGraph, CrewAI, or custom Python agents.
 
 ## Quickstart (Docker Compose)
 
@@ -31,34 +35,29 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
-### Example API Flow
+## Install & Use the Python SDK (`oacp_sdk`)
 
-1. **Issue a bootstrap JWT (`admin`):**
-   ```bash
-   TOKEN=$(curl -s -X POST http://localhost:8000/v1/auth/token \
-     -H "Content-Type: application/json" \
-     -H "X-Bootstrap-Secret: dev-only-bootstrap-secret-change-in-prod" \
-     -d '{"tenant_id":"tenant-a","subject":"sec-admin","role":"admin"}' | python -c "import sys,json;print(json.load(sys.stdin)['access_token'])")
-   ```
+```bash
+pip install git+https://github.com/AkulaGowtham/open-agent-control-plane.git
+```
 
-2. **Register an agent:**
-   ```bash
-   curl -s -X POST http://localhost:8000/v1/agents \
-     -H "Authorization: Bearer $TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"name":"ops-agent","tenant_id":"tenant-a","allowed_tools":["math_eval","sql_readonly_query","deploy_release"]}'
-   ```
+```python
+from oacp_sdk import ControlPlaneClient, PendingApprovalError
 
-3. **Execute sandboxed tools & verify audit chain:**
-   ```bash
-   curl -s -X POST http://localhost:8000/v1/tools/execute \
-     -H "Authorization: Bearer $TOKEN" \
-     -H "Content-Type: application/json" \
-     -H "Idempotency-Key: req-001" \
-     -d '{"agent_id":"<AGENT_ID>","tenant_id":"tenant-a","tool_name":"sql_readonly_query","arguments":{"sql":"SELECT id FROM accounts"}}'
+async with ControlPlaneClient("http://localhost:8000", bearer_token="<TOKEN>") as oacp:
+    try:
+        result = await oacp.execute_tool(
+            agent_id="<AGENT_ID>",
+            tenant_id="tenant-a",
+            tool_name="sql_readonly_query",
+            arguments={"sql": "SELECT id FROM accounts"},
+            raise_on_pending=True,
+        )
+    except PendingApprovalError as pending:
+        print("Paused for HITL approval:", pending.approval_id)
+```
 
-   curl -s http://localhost:8000/v1/audit-logs/verify -H "Authorization: Bearer $TOKEN"
-   ```
+See [examples/quickstart_agent.py](examples/quickstart_agent.py) for a complete runnable flow.
 
 ## Local Development, OPA Policy Tests & `pytest`
 
@@ -71,3 +70,8 @@ opa test policies/ -v
 ruff check .
 pytest -v
 ```
+
+## Contributing & Security
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for PR requirements (`ruff`, `opa test`, `pytest`).
+- See [SECURITY.md](SECURITY.md) for responsible vulnerability disclosure.
+- Licensed under the [Apache License 2.0](LICENSE).

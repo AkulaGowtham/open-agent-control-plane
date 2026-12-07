@@ -24,6 +24,7 @@ from app.models import AuditLog, Base
 from app.opa_client import OPAClient, OPADecision
 from app.routes import get_opa_client
 from app.tool_executor import seed_default_tools
+from oacp_sdk import ControlPlaneClient, ControlPlaneDeniedError, PendingApprovalError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -486,3 +487,121 @@ def test_alembic_migrations_apply_cleanly(tmp_path: Path):
     )
     assert res.returncode == 0, res.stderr
     assert db_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_oacp_sdk_end_to_end_with_hitl_and_audit_verify(client):
+    _, _, app = client
+    settings = get_settings()
+    transport = httpx.ASGITransport(app=app)
+
+    async with ControlPlaneClient(base_url="http://testserver", transport=transport) as sdk:
+        await sdk.issue_token(
+            tenant_id="tenant-sdk",
+            subject="sdk-admin",
+            role="admin",
+            bootstrap_secret=settings.bootstrap_admin_secret,
+        )
+        agent = await sdk.register_agent(
+            name="sdk-agent",
+            tenant_id="tenant-sdk",
+            allowed_tools=["math_eval", "deploy_release"],
+        )
+        agent_id = agent["id"]
+
+        ok = await sdk.execute_tool(
+            agent_id=agent_id,
+            tenant_id="tenant-sdk",
+            tool_name="math_eval",
+            arguments={"expression": "3 * 14"},
+        )
+        assert ok["output"]["value"] == 42
+
+        with pytest.raises(ControlPlaneDeniedError):
+            await sdk.execute_tool(
+                agent_id=agent_id,
+                tenant_id="tenant-sdk",
+                tool_name="http_fetch",
+                arguments={"url": "https://example.com"},
+            )
+
+        with pytest.raises(PendingApprovalError) as exc_info:
+            await sdk.execute_tool(
+                agent_id=agent_id,
+                tenant_id="tenant-sdk",
+                tool_name="deploy_release",
+                arguments={"version": "v1.0.0"},
+                raise_on_pending=True,
+            )
+
+        await sdk.approve_request(approval_id=exc_info.value.approval_id, tenant_id="tenant-sdk")
+        done = await sdk.execute_tool(
+            agent_id=agent_id,
+            tenant_id="tenant-sdk",
+            tool_name="deploy_release",
+            arguments={"version": "v1.0.0"},
+            approval_id=exc_info.value.approval_id,
+        )
+        assert done["status"] == "executed"
+
+        verify = await sdk.verify_audit_chain()
+        assert verify["valid"] is True
+        assert verify["checked_entries"] >= 4
+
+
+@pytest.mark.asyncio
+async def test_live_integration_postgres_opa_redis():
+    if os.getenv("RUN_LIVE_INTEGRATION") != "1":
+        pytest.skip("Set RUN_LIVE_INTEGRATION=1 to run against live Postgres, OPA, and Redis")
+
+    get_settings.cache_clear()
+    settings = get_settings()
+    app = create_app()
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as raw_client:
+            ready = await raw_client.get("/ready")
+            assert ready.status_code == 200, ready.text
+            assert ready.json() == {"status": "ready", "database": "ok", "opa": "ok", "redis": "ok"}
+
+        async with ControlPlaneClient(base_url="http://testserver", transport=transport) as sdk:
+            await sdk.issue_token(
+                tenant_id="tenant-live",
+                subject="live-admin",
+                role="admin",
+                bootstrap_secret=settings.bootstrap_admin_secret,
+            )
+            agent = await sdk.register_agent(
+                name="live-agent",
+                tenant_id="tenant-live",
+                allowed_tools=["math_eval", "deploy_release"],
+            )
+            res = await sdk.execute_tool(
+                agent_id=agent["id"],
+                tenant_id="tenant-live",
+                tool_name="math_eval",
+                arguments={"expression": "100 + 23"},
+                idempotency_key="live-idem-1",
+            )
+            assert res["output"]["value"] == 123
+
+            with pytest.raises(PendingApprovalError) as pending:
+                await sdk.execute_tool(
+                    agent_id=agent["id"],
+                    tenant_id="tenant-live",
+                    tool_name="deploy_release",
+                    arguments={"version": "v1.0.0"},
+                    raise_on_pending=True,
+                )
+            await sdk.approve_request(approval_id=pending.value.approval_id, tenant_id="tenant-live")
+            executed = await sdk.execute_tool(
+                agent_id=agent["id"],
+                tenant_id="tenant-live",
+                tool_name="deploy_release",
+                arguments={"version": "v1.0.0"},
+                approval_id=pending.value.approval_id,
+            )
+            assert executed["status"] == "executed"
+            verify = await sdk.verify_audit_chain()
+            assert verify["valid"] is True

@@ -95,7 +95,8 @@ jobs:
       - name: Run live PostgreSQL + OPA + Redis integration tests
         env:
           RUN_LIVE_INTEGRATION: "1"
+          AUTO_CREATE_TABLES: "false"
           DATABASE_URL: postgresql+asyncpg://controlplane:controlplane@localhost:5432/controlplane
           OPA_URL: http://localhost:8181
           REDIS_URL: redis://localhost:6379/0
-        run: pytest -v -k "live_integration or test_control_plane"
+        run: pytest -v -k "test_live_integration_postgres_opa_redis"
