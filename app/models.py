@@ -68,6 +68,7 @@ class ApprovalRequest(Base):
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     tool_name: Mapped[str] = mapped_column(String(120), nullable=False)
     arguments: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    arguments_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     risk_level: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending_approval", index=True)
     approved_by: Mapped[str | None] = mapped_column(String(120), nullable=True)

@@ -6,6 +6,7 @@ import ast
 import asyncio
 import ipaddress
 import operator
+import re
 import socket
 from typing import Any
 from urllib.parse import urlparse
@@ -144,10 +145,49 @@ def safe_math_eval(expression: str) -> float | int:
     return _eval(tree)
 
 
+_FORBIDDEN_SQL_FUNCTIONS = {
+    "sleep",
+    "benchmark",
+    "load_file",
+    "set_config",
+    "current_setting",
+    "query_to_xml",
+    "query_to_json",
+    "eval",
+    "exec",
+    "execute",
+    "randomblob",
+    "zeroblob",
+}
+_FORBIDDEN_SQL_FUNCTION_PREFIXES = ("pg_", "dblink", "lo_", "sys_")
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if IP (or its IPv4-mapped address) is private, loopback, link-local, or non-public."""
+    targets = [ip]
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        targets.append(ip.ipv4_mapped)
+    return any(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+        for addr in targets
+    )
+
+
 def validate_and_cap_readonly_sql(sql: str, max_limit: int = 100) -> str:
-    """Parse SQL with sqlglot, block non-SELECT / mutating statements, and cap LIMIT."""
+    """Parse SQL strictly with sqlglot, block mutations/side-effecting functions/dialect escapes, and cap LIMIT."""
+    if "/*!" in sql or re.search(r"\binto\s+(outfile|dumpfile)\b", sql, flags=re.IGNORECASE):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden SQL dialect comment or file output clause detected",
+        )
+
     try:
-        statements = sqlglot.parse(sql)
+        statements = sqlglot.parse(sql, read="postgres")
     except sqlglot.errors.ParseError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Invalid SQL: {exc}") from exc
 
@@ -161,13 +201,39 @@ def validate_and_cap_readonly_sql(sql: str, max_limit: int = 100) -> str:
             detail=f"Only read-only SELECT queries are permitted (got {type(stmt).__name__})",
         )
 
-    forbidden_nodes = (exp.Insert, exp.Update, exp.Delete, exp.Drop, exp.Alter, exp.Create, exp.Command)
+    if stmt.args.get("into") is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="SELECT ... INTO is forbidden")
+
+    forbidden_nodes = (
+        exp.Insert,
+        exp.Update,
+        exp.Delete,
+        exp.Drop,
+        exp.Alter,
+        exp.Create,
+        exp.Command,
+        exp.Copy,
+        exp.LoadData,
+        exp.Into,
+    )
     for node in stmt.walk():
         if isinstance(node, forbidden_nodes):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Forbidden SQL operation detected: {type(node).__name__}",
             )
+        if isinstance(node, (exp.Func, exp.Anonymous)):
+            raw_name = (
+                getattr(node, "name", "")
+                if isinstance(node, exp.Anonymous)
+                else (node.sql_name() if hasattr(node, "sql_name") else getattr(node, "name", ""))
+            )
+            func_name = str(raw_name or "").strip('"` ').lower().split(".")[-1]
+            if func_name in _FORBIDDEN_SQL_FUNCTIONS or func_name.startswith(_FORBIDDEN_SQL_FUNCTION_PREFIXES):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Forbidden SQL function detected: {func_name}",
+                )
 
     limit_expr = stmt.args.get("limit")
     if limit_expr is None:
@@ -183,8 +249,8 @@ def validate_and_cap_readonly_sql(sql: str, max_limit: int = 100) -> str:
     return stmt.sql()
 
 
-def validate_public_http_url(url: str) -> str:
-    """Reject non-HTTP(S) schemes and private/loopback/link-local SSRF targets."""
+def resolve_and_pin_public_http_url(url: str) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Validate HTTP(S) URL, block non-public IPs, and pin connect URL to the verified public IP."""
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid HTTP(S) URL")
@@ -193,16 +259,35 @@ def validate_public_http_url(url: str) -> str:
     if hostname in {"localhost", "metadata.google.internal"}:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="SSRF target blocked")
 
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
-        addr_infos = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
+        addr_infos = socket.getaddrinfo(hostname, port)
     except socket.gaierror as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Unresolvable host: {exc}") from exc
 
+    pinned_ip: str | None = None
     for info in addr_infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        raw_addr = info[4][0].split("%")[0]
+        ip = ipaddress.ip_address(raw_addr)
+        if _is_disallowed_ip(ip):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"SSRF private IP blocked: {ip}")
+        if pinned_ip is None:
+            pinned_ip = str(ip)
 
+    if pinned_ip is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="No public IP resolved")
+
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+    pinned_url = parsed._replace(netloc=pinned_netloc).geturl()
+    headers = {"Host": parsed.netloc}
+    extensions: dict[str, Any] = {"sni_hostname": hostname} if parsed.scheme == "https" else {}
+    return pinned_url, headers, extensions
+
+
+def validate_public_http_url(url: str) -> str:
+    """Reject non-HTTP(S) schemes and private/loopback/link-local SSRF targets."""
+    resolve_and_pin_public_http_url(url)
     return url
 
 
@@ -247,10 +332,24 @@ async def execute_sandboxed_tool(tool_name: str, arguments: dict[str, Any], time
             return {"tool": tool_name, "validated_sql": normalized_sql, "rows": []}
 
         if tool_name == "http_fetch":
-            safe_url = validate_public_http_url(str(arguments["url"]))
-            async with httpx.AsyncClient(timeout=float(timeout_seconds), follow_redirects=False) as client:
-                resp = await client.get(safe_url)
-                return {"tool": tool_name, "url": safe_url, "status_code": resp.status_code, "bytes": len(resp.content)}
+            original_url = str(arguments["url"])
+            pinned_url, pin_headers, pin_extensions = resolve_and_pin_public_http_url(original_url)
+            try:
+                async with httpx.AsyncClient(
+                    timeout=float(timeout_seconds), follow_redirects=False, trust_env=False
+                ) as client:
+                    resp = await client.get(pinned_url, headers=pin_headers, extensions=pin_extensions)
+                    return {
+                        "tool": tool_name,
+                        "url": original_url,
+                        "status_code": resp.status_code,
+                        "bytes": len(resp.content),
+                    }
+            except httpx.HTTPError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Upstream HTTP request failed: {exc}",
+                ) from exc
 
         if tool_name == "webhook_dispatch":
             safe_url = validate_public_http_url(str(arguments["url"]))

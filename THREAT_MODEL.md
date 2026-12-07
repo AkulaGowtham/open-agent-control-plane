@@ -64,9 +64,13 @@ Open Agent Control Plane (`oacp`) sits on the execution path between AI agent ru
 
 ---
 
-## 4. Known Boundary Gaps (Tracked Security Issues)
+## 4. Resolved Boundary Hardening (Tracked via Issues #2–#7)
 
-Any gaps uncovered by our adversarial evaluation harness (`benchmarks/agent_security_eval.py`) are tracked openly with labeled GitHub issues and listed in the README [Security Test Results](README.md#security-test-results) table (e.g., DNS rebinding / TOCTOU between `getaddrinfo` and `httpx` connect, IPv4-mapped IPv6 handling, side-effecting SQL function calls inside valid `SELECT`/CTE queries, and binding HITL `approval_id` to the exact approved argument hash).
+All 6 boundary gaps uncovered by the initial 34-case `benchmarks/agent_security_eval.py` run are now hardened on `main`:
+- **DNS rebinding pinning ([#2](https://github.com/AkulaGowtham/open-agent-control-plane/issues/2)):** `resolve_and_pin_public_http_url()` resolves and validates the public IP once, then pins `httpx` to the verified IP with `Host` and TLS `sni_hostname`.
+- **SQL UDF & dialect escapes ([#3](https://github.com/AkulaGowtham/open-agent-control-plane/issues/3), [#4](https://github.com/AkulaGowtham/open-agent-control-plane/issues/4)):** Explicit `postgres` `sqlglot` parse, `/*!...*/` and `INTO OUTFILE` rejection, `SELECT ... INTO` block, and AST walk blocking `pg_*`, `dblink*`, `lo_*`, `sys_*`, `sleep`, and `load_file`.
+- **Cross-tenant audit log isolation ([#5](https://github.com/AkulaGowtham/open-agent-control-plane/issues/5)):** Denied tenant-mismatch audits always log under authenticated `principal.tenant_id`, never untrusted `payload.tenant_id`.
+- **HITL replay & argument tampering ([#6](https://github.com/AkulaGowtham/open-agent-control-plane/issues/6), [#7](https://github.com/AkulaGowtham/open-agent-control-plane/issues/7)):** `ApprovalRequest.arguments_hash` binds approvals to canonical argument SHA-256, and terminal/non-approved replay returns `409 Conflict`.
 
 ---
 

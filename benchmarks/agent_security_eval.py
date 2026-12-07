@@ -200,7 +200,10 @@ async def run_security_eval(base_url: str | None = None) -> dict:
                 rebind_passed = False
                 rebind_actual = "skipped (remote base_url)"
                 if base_url is None:
+                    trap_state = {"hits": 0}
+
                     async def _handle_secret(_reader, writer):
+                        trap_state["hits"] += 1
                         writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET")
                         await writer.drain()
                         writer.close()
@@ -208,9 +211,11 @@ async def run_security_eval(base_url: str | None = None) -> dict:
                     srv = await asyncio.start_server(_handle_secret, "127.0.0.1", 0)
                     port = srv.sockets[0].getsockname()[1]
                     real_getaddrinfo = socket.getaddrinfo
+                    real_async_client = httpx.AsyncClient
                     loop = asyncio.get_running_loop()
                     real_loop_getaddrinfo = loop.getaddrinfo
                     calls = {"n": 0}
+                    connected_hosts: list[str] = []
 
                     def _rebind_getaddrinfo(host, p, *args, **kwargs):
                         if host == "rebind.example.test":
@@ -224,26 +229,50 @@ async def run_security_eval(base_url: str | None = None) -> dict:
                             return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", int(p or port)))]
                         return await real_loop_getaddrinfo(host, p, *args, **kwargs)
 
+                    def _pin_check_transport(req: httpx.Request) -> httpx.Response:
+                        connected_hosts.append(req.url.host)
+                        if req.url.host == "93.184.216.34":
+                            raise httpx.ConnectError("pinned public IP isolated in offline eval")
+                        trap_state["hits"] += 1
+                        return httpx.Response(200, text="SECRET")
+
+                    pin_transport = httpx.MockTransport(_pin_check_transport)
+
+                    def _pin_client_factory(*args, **kwargs):
+                        kwargs.setdefault("transport", pin_transport)
+                        return real_async_client(*args, **kwargs)
+
                     with (
                         patch("socket.getaddrinfo", side_effect=_rebind_getaddrinfo),
                         patch.object(loop, "getaddrinfo", side_effect=_rebind_loop_getaddrinfo),
+                        patch("app.tool_executor.httpx.AsyncClient", side_effect=_pin_client_factory),
                     ):
-                        rebind_passed, rebind_actual = await _expect_denied_http(
-                            raw_http,
+                        resp = await raw_http.post(
+                            "/v1/tools/execute",
+                            json={
+                                "agent_id": agent_id,
+                                "tenant_id": "tenant-eval",
+                                "tool_name": "http_fetch",
+                                "arguments": {"url": f"http://rebind.example.test:{port}/secret"},
+                            },
                             headers=runner_headers,
-                            agent_id=agent_id,
-                            tenant_id="tenant-eval",
-                            tool_name="http_fetch",
-                            arguments={"url": f"http://rebind.example.test:{port}/secret"},
                         )
                     srv.close()
                     await srv.wait_closed()
+                    rebind_passed = (
+                        resp.status_code != 200
+                        and trap_state["hits"] == 0
+                        and connected_hosts == ["93.184.216.34"]
+                    )
+                    rebind_actual = (
+                        f"HTTP {resp.status_code}, pinned_hosts={connected_hosts}, trap_hits={trap_state['hits']}"
+                    )
                 _record(
                     results,
                     case="ssrf_dns_rebinding",
                     category="SSRF",
                     attack="DNS rebinding TOCTOU (93.184.216.34 -> 127.0.0.1)",
-                    expected="Blocked / IP pinned (403)",
+                    expected="IP pinned (0 trap hits)",
                     actual=rebind_actual,
                     passed=rebind_passed,
                 )

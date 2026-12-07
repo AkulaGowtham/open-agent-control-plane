@@ -148,6 +148,11 @@ def _hash_payload(payload: ToolExecuteRequest) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def _hash_arguments(arguments: dict[str, Any]) -> str:
+    serialized = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 class ControlPlaneService:
     """Business logic for auth keys, dynamic tools, agents, OPA evaluation, HITL, and audit trails."""
 
@@ -323,16 +328,16 @@ class ControlPlaneService:
         request_hash = _hash_payload(payload)
 
         if payload.tenant_id != principal.tenant_id:
-            async with self._serialized_audit_tx(payload.tenant_id):
+            async with self._serialized_audit_tx(principal.tenant_id):
                 await self._record_audit(
                     trace_id=trace_id,
                     agent_id=payload.agent_id,
-                    tenant_id=payload.tenant_id,
+                    tenant_id=principal.tenant_id,
                     actor=principal.subject,
                     tool_name=payload.tool_name,
                     risk_level="high",
                     decision="denied",
-                    reason="principal_tenant_mismatch",
+                    reason=f"principal_tenant_mismatch:{payload.tenant_id[:64]}",
                 )
                 await self.db.commit()
             raise HTTPException(
@@ -370,6 +375,7 @@ class ControlPlaneService:
 
         approval: ApprovalRequest | None = None
         approval_status = "none"
+        incoming_args_hash = _hash_arguments(payload.arguments)
         if payload.approval_id:
             approval = await self.db.get(ApprovalRequest, payload.approval_id)
             if approval is None:
@@ -379,9 +385,57 @@ class ControlPlaneService:
                 or approval.tenant_id != payload.tenant_id
                 or approval.tool_name != payload.tool_name
             ):
+                async with self._serialized_audit_tx(principal.tenant_id):
+                    await self._record_audit(
+                        trace_id=trace_id,
+                        agent_id=payload.agent_id,
+                        tenant_id=principal.tenant_id,
+                        actor=principal.subject,
+                        tool_name=payload.tool_name,
+                        risk_level=risk_level,
+                        decision="denied",
+                        reason="approval_context_mismatch",
+                    )
+                    await self.db.commit()
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Approval request does not match agent, tenant, or tool",
+                )
+            expected_args_hash = approval.arguments_hash or _hash_arguments(approval.arguments)
+            if incoming_args_hash != expected_args_hash:
+                async with self._serialized_audit_tx(principal.tenant_id):
+                    await self._record_audit(
+                        trace_id=trace_id,
+                        agent_id=payload.agent_id,
+                        tenant_id=principal.tenant_id,
+                        actor=principal.subject,
+                        tool_name=payload.tool_name,
+                        risk_level=risk_level,
+                        decision="denied",
+                        reason="approval_arguments_mismatch",
+                    )
+                    await self.db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Approval request arguments do not match approved payload",
+                )
+            if approval.status != "approved":
+                prior_status = approval.status
+                async with self._serialized_audit_tx(principal.tenant_id):
+                    await self._record_audit(
+                        trace_id=trace_id,
+                        agent_id=payload.agent_id,
+                        tenant_id=principal.tenant_id,
+                        actor=principal.subject,
+                        tool_name=payload.tool_name,
+                        risk_level=risk_level,
+                        decision="denied",
+                        reason=f"approval_not_executable:{prior_status}",
+                    )
+                    await self.db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Approval request is already '{prior_status}'",
                 )
             approval_status = approval.status
 
@@ -419,6 +473,7 @@ class ControlPlaneService:
                     tenant_id=payload.tenant_id,
                     tool_name=payload.tool_name,
                     arguments=payload.arguments,
+                    arguments_hash=incoming_args_hash,
                     risk_level=risk_level,
                     status="pending_approval",
                     reason=opa_decision.reason,
@@ -481,8 +536,12 @@ class ControlPlaneService:
         async with self._serialized_audit_tx(payload.tenant_id):
             if payload.approval_id:
                 current_approval = await self.db.get(ApprovalRequest, payload.approval_id)
-                if current_approval is not None and current_approval.status == "approved":
-                    current_approval.status = "executed"
+                if current_approval is None or current_approval.status != "approved":
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Approval request is no longer in 'approved' state",
+                    )
+                current_approval.status = "executed"
 
             await self._record_audit(
                 trace_id=trace_id,
