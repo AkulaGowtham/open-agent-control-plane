@@ -1,4 +1,4 @@
-"""Application configuration and structured JSON logging."""
+"""Application configuration, production secret guards, and structured JSON logging."""
 
 import json
 import logging
@@ -7,6 +7,9 @@ from datetime import UTC, datetime
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEV_JWT_SECRET = "dev-only-jwt-secret-change-before-production-use"
+DEV_BOOTSTRAP_SECRET = "dev-only-bootstrap-secret-change-in-prod"
 
 trace_id_ctx: ContextVar[str] = ContextVar("trace_id", default="-")
 tenant_id_ctx: ContextVar[str] = ContextVar("tenant_id", default="-")
@@ -24,12 +27,29 @@ class Settings(BaseSettings):
     auto_create_tables: bool = True
     opa_url: str = "http://localhost:8181"
     opa_timeout_seconds: float = 3.0
+    policy_path: str = "policies/agent_authz.rego"
     redis_url: str = ""
     rate_limit_per_minute: int = 120
-    jwt_secret_key: str = "dev-only-jwt-secret-change-before-production-use"
+    approval_ttl_seconds: int = 900
+    jwt_secret_key: str = DEV_JWT_SECRET
     jwt_algorithm: str = "HS256"
     jwt_ttl_minutes: int = 60
-    bootstrap_admin_secret: str = "dev-only-bootstrap-secret-change-in-prod"
+    jwt_issuer: str = "open-agent-control-plane"
+    jwt_audience: str = "oacp-api"
+    bootstrap_admin_secret: str = DEV_BOOTSTRAP_SECRET
+    disable_bootstrap_auth: bool = False
+
+
+def validate_runtime_security(settings: Settings) -> None:
+    """Fail closed at startup if production runs with weak or example secrets."""
+    if settings.app_env.lower() != "production":
+        return
+    if settings.jwt_secret_key == DEV_JWT_SECRET or len(settings.jwt_secret_key) < 32:
+        raise RuntimeError("Production startup blocked: JWT_SECRET_KEY must be >= 32 chars and non-default")
+    if not settings.disable_bootstrap_auth and (
+        settings.bootstrap_admin_secret == DEV_BOOTSTRAP_SECRET or len(settings.bootstrap_admin_secret) < 32
+    ):
+        raise RuntimeError("Production startup blocked: BOOTSTRAP_ADMIN_SECRET must be >= 32 chars or disabled")
 
 
 class JsonLogFormatter(logging.Formatter):

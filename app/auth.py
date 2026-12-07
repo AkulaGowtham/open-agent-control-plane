@@ -8,6 +8,7 @@ import hmac
 import logging
 import secrets
 import time
+import uuid
 from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -46,13 +47,16 @@ def generate_api_key() -> tuple[str, str, str]:
 
 
 def create_access_token(*, subject: str, tenant_id: str, role: str, settings: Settings) -> tuple[str, int]:
-    """Sign a short-lived HS256 JWT bound to tenant_id and role."""
+    """Sign a short-lived HS256 JWT bound to tenant_id, role, issuer, and audience."""
     ttl_seconds = settings.jwt_ttl_minutes * 60
     now = datetime.now(UTC)
     payload = {
         "sub": subject,
         "tenant_id": tenant_id,
         "role": role,
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
+        "jti": str(uuid.uuid4()),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
     }
@@ -128,7 +132,14 @@ async def get_current_principal(
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
         try:
-            decoded = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+            decoded = jwt.decode(
+                token,
+                settings.jwt_secret_key,
+                algorithms=[settings.jwt_algorithm],
+                issuer=settings.jwt_issuer,
+                audience=settings.jwt_audience,
+                options={"require": ["exp", "iat", "sub", "iss", "aud"]},
+            )
             subject = str(decoded.get("sub", ""))
             tenant_id = str(decoded.get("tenant_id", ""))
             role = str(decoded.get("role", ""))
@@ -176,5 +187,7 @@ def require_roles(*allowed_roles: str) -> Callable[[Principal], Principal]:
 
 def verify_bootstrap_secret(secret_header: str | None, settings: Settings) -> None:
     """Constant-time validation of the bootstrap admin secret."""
+    if settings.disable_bootstrap_auth:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bootstrap token issuance is disabled")
     if not secret_header or not hmac.compare_digest(secret_header, settings.bootstrap_admin_secret):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid bootstrap secret")

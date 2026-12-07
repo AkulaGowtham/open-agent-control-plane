@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -18,9 +19,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.auth import RateLimiter, create_access_token
-from app.config import get_settings
+from app.config import Settings, get_settings, validate_runtime_security
 from app.main import create_app
-from app.models import AuditLog, Base
+from app.models import Agent, ApprovalRequest, AuditLog, Base
 from app.opa_client import OPAClient, OPADecision
 from app.routes import get_opa_client
 from app.tool_executor import seed_default_tools
@@ -645,3 +646,217 @@ async def test_agent_security_eval_harness():
     report = await run_security_eval(base_url=None)
     assert report["all_passed"] is True
     assert report["passed"] == 8
+
+
+@pytest.mark.asyncio
+async def test_approval_rejects_mutated_arguments_replay_and_expiry(client):
+    ac, _, app = client
+    agent_id = await _register_agent(ac, "tenant-a", ["deploy_release"])
+    runner_hdr = _auth_headers("tenant-a", role="agent_runner")
+    approver_hdr = _auth_headers("tenant-a", role="approver", subject="sec-lead")
+
+    pending = await ac.post(
+        "/v1/tools/execute",
+        json={
+            "agent_id": agent_id,
+            "tenant_id": "tenant-a",
+            "tool_name": "deploy_release",
+            "arguments": {"version": "v1.0.0"},
+        },
+        headers=runner_hdr,
+    )
+    assert pending.status_code == 202
+    approval_id = pending.json()["approval_id"]
+
+    assert (
+        await ac.post(
+            f"/v1/approvals/{approval_id}/approve",
+            json={"tenant_id": "tenant-a", "reason": "Approved v1.0.0"},
+            headers=approver_hdr,
+        )
+    ).status_code == 200
+
+    # Adversarial Use Case 1: Mutated arguments after approval MUST be rejected
+    tampered = await ac.post(
+        "/v1/tools/execute",
+        json={
+            "agent_id": agent_id,
+            "tenant_id": "tenant-a",
+            "tool_name": "deploy_release",
+            "arguments": {"version": "v2.0.0-malicious"},
+            "approval_id": approval_id,
+        },
+        headers=runner_hdr,
+    )
+    assert tampered.status_code == 403
+    assert "hash mismatch" in tampered.json()["detail"].lower()
+
+    # Exact approved intent succeeds once
+    ok = await ac.post(
+        "/v1/tools/execute",
+        json={
+            "agent_id": agent_id,
+            "tenant_id": "tenant-a",
+            "tool_name": "deploy_release",
+            "arguments": {"version": "v1.0.0"},
+            "approval_id": approval_id,
+        },
+        headers=runner_hdr,
+    )
+    assert ok.status_code == 200
+    assert ok.json()["output"]["execution_mode"] == "simulated"
+
+    # Adversarial Use Case 2: Replaying an already-consumed approval MUST fail with 409
+    replay = await ac.post(
+        "/v1/tools/execute",
+        json={
+            "agent_id": agent_id,
+            "tenant_id": "tenant-a",
+            "tool_name": "deploy_release",
+            "arguments": {"version": "v1.0.0"},
+            "approval_id": approval_id,
+        },
+        headers=runner_hdr,
+    )
+    assert replay.status_code == 409
+
+    # Adversarial Use Case 3: Expired approval MUST be rejected
+    pending2 = await ac.post(
+        "/v1/tools/execute",
+        json={
+            "agent_id": agent_id,
+            "tenant_id": "tenant-a",
+            "tool_name": "deploy_release",
+            "arguments": {"version": "v1.0.1"},
+        },
+        headers=runner_hdr,
+    )
+    exp_id = pending2.json()["approval_id"]
+    async with app.state.session_maker() as db:
+        await db.execute(
+            update(ApprovalRequest)
+            .where(ApprovalRequest.id == exp_id)
+            .values(status="approved", expires_at=datetime.now(UTC) - timedelta(minutes=5))
+        )
+        await db.commit()
+
+    expired_resp = await ac.post(
+        "/v1/tools/execute",
+        json={
+            "agent_id": agent_id,
+            "tenant_id": "tenant-a",
+            "tool_name": "deploy_release",
+            "arguments": {"version": "v1.0.1"},
+            "approval_id": exp_id,
+        },
+        headers=runner_hdr,
+    )
+    assert expired_resp.status_code == 403
+    assert "expired" in expired_resp.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_approval_blocked_when_agent_revoked_after_approval(client):
+    ac, _, app = client
+    agent_id = await _register_agent(ac, "tenant-a", ["deploy_release"])
+    runner_hdr = _auth_headers("tenant-a", role="agent_runner")
+    approver_hdr = _auth_headers("tenant-a", role="approver")
+
+    pending = await ac.post(
+        "/v1/tools/execute",
+        json={"agent_id": agent_id, "tenant_id": "tenant-a", "tool_name": "deploy_release", "arguments": {"version": "v1.2"}},
+        headers=runner_hdr,
+    )
+    approval_id = pending.json()["approval_id"]
+    await ac.post(
+        f"/v1/approvals/{approval_id}/approve",
+        json={"tenant_id": "tenant-a", "reason": "ok"},
+        headers=approver_hdr,
+    )
+
+    async with app.state.session_maker() as db:
+        await db.execute(update(Agent).where(Agent.id == agent_id).values(is_active=False))
+        await db.commit()
+
+    revoked_resp = await ac.post(
+        "/v1/tools/execute",
+        json={
+            "agent_id": agent_id,
+            "tenant_id": "tenant-a",
+            "tool_name": "deploy_release",
+            "arguments": {"version": "v1.2"},
+            "approval_id": approval_id,
+        },
+        headers=runner_hdr,
+    )
+    assert revoked_resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_unknown_tool_rejected_with_501_and_ssrf_edge_cases(client):
+    ac, _, _ = client
+    agent_id = await _register_agent(ac, "tenant-a", ["unimplemented_tool", "http_fetch"])
+    headers = _auth_headers("tenant-a", role="agent_runner")
+
+    unknown = await ac.post(
+        "/v1/tools/execute",
+        json={"agent_id": agent_id, "tenant_id": "tenant-a", "tool_name": "unimplemented_tool", "arguments": {}},
+        headers=headers,
+    )
+    assert unknown.status_code == 501
+
+    for bad_url in (
+        "https://user:pass@example.com/resource",
+        "http://[::ffff:127.0.0.1]/admin",
+        "https://example.com:8443/internal",
+    ):
+        ssrf = await ac.post(
+            "/v1/tools/execute",
+            json={"agent_id": agent_id, "tenant_id": "tenant-a", "tool_name": "http_fetch", "arguments": {"url": bad_url}},
+            headers=headers,
+        )
+        assert ssrf.status_code == 403, f"Expected 403 for {bad_url}"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_audit_appends_never_fork_chain(client):
+    ac, _, _ = client
+    agent_id = await _register_agent(ac, "tenant-a", ["math_eval"])
+    headers = _auth_headers("tenant-a", role="agent_runner")
+
+    async def call_math(i: int):
+        return await ac.post(
+            "/v1/tools/execute",
+            json={
+                "agent_id": agent_id,
+                "tenant_id": "tenant-a",
+                "tool_name": "math_eval",
+                "arguments": {"expression": f"{i} + 1"},
+            },
+            headers=headers,
+        )
+
+    responses = await asyncio.gather(*(call_math(i) for i in range(8)))
+    assert all(r.status_code == 200 for r in responses)
+
+    verify = await ac.get("/v1/audit-logs/verify", headers=headers)
+    assert verify.status_code == 200
+    assert verify.json()["valid"] is True
+    assert verify.json()["checked_entries"] == 8
+
+    logs = (await ac.get("/v1/audit-logs", headers=headers)).json()
+    assert sorted(entry["sequence"] for entry in logs) == list(range(1, 9))
+
+
+def test_production_startup_fails_closed_on_dev_secrets():
+    with pytest.raises(RuntimeError, match="JWT_SECRET_KEY"):
+        validate_runtime_security(Settings(app_env="production"))
+
+    with pytest.raises(RuntimeError, match="BOOTSTRAP_ADMIN_SECRET"):
+        validate_runtime_security(
+            Settings(app_env="production", jwt_secret_key="a" * 40, disable_bootstrap_auth=False)
+        )
+
+    validate_runtime_security(
+        Settings(app_env="production", jwt_secret_key="a" * 40, disable_bootstrap_auth=True)
+    )

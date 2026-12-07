@@ -1,4 +1,4 @@
-"""SQLAlchemy async ORM models for agents, tools, API keys, approvals, idempotency, and hash-chained audit logs."""
+"""SQLAlchemy async ORM models for agents, tools, API keys, approvals, idempotency, and audit chains."""
 
 import uuid
 from datetime import UTC, datetime
@@ -59,7 +59,7 @@ class ApiKey(Base):
 
 
 class ApprovalRequest(Base):
-    """Human-in-the-loop approval record for high-risk tool executions."""
+    """Immutable-intent human-in-the-loop approval record for high-risk tool executions."""
 
     __tablename__ = "approval_requests"
 
@@ -67,11 +67,16 @@ class ApprovalRequest(Base):
     agent_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     tool_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    tool_version: Mapped[str] = mapped_column(String(32), nullable=False, default="1.0.0")
     arguments: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    arguments_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    policy_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     risk_level: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending_approval", index=True)
     approved_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
@@ -93,17 +98,32 @@ class IdempotencyRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
+class AuditChainHead(Base):
+    """Per-tenant chain head row used for transactional audit serialization."""
+
+    __tablename__ = "audit_chain_heads"
+
+    tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    last_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="GENESIS")
+
+
 class AuditLog(Base):
     """Tamper-evident hash-chained audit trail entry persisted on every policy evaluation."""
 
     __tablename__ = "audit_logs"
+    __table_args__ = (UniqueConstraint("tenant_id", "sequence", name="uq_audit_tenant_seq"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     trace_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     agent_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     actor: Mapped[str] = mapped_column(String(120), nullable=False)
     tool_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    arguments_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    approval_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    policy_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     risk_level: Mapped[str] = mapped_column(String(32), nullable=False)
     decision: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     reason: Mapped[str] = mapped_column(String(255), nullable=False)

@@ -147,11 +147,16 @@ class ApprovalResponse(BaseModel):
     agent_id: str
     tenant_id: str
     tool_name: str
+    tool_version: str
     arguments: dict[str, Any]
+    arguments_hash: str
+    policy_digest: str
     risk_level: str
     status: str
     approved_by: str | None
     reason: str | None
+    expires_at: datetime
+    consumed_at: datetime | None
     created_at: datetime
     updated_at: datetime
 
@@ -162,11 +167,15 @@ class AuditLogResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    sequence: int
     trace_id: str
     agent_id: str
     tenant_id: str
     actor: str
     tool_name: str
+    arguments_hash: str
+    approval_id: str | None
+    policy_digest: str
     risk_level: str
     decision: str
     reason: str

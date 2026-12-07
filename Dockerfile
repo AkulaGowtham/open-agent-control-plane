@@ -6,12 +6,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && addgroup --system oacp \
+    && adduser --system --ingroup oacp oacp
 
 COPY alembic.ini .
 COPY alembic ./alembic
 COPY app ./app
 COPY policies ./policies
+
+RUN chown -R oacp:oacp /app
+USER oacp
 
 EXPOSE 8000
 
