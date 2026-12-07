@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Open Agent Control Plane — Console & Agent Testing</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #121a2f;
+      --border: #253256;
+      --text: #e6ecff;
+      --muted: #93a3c8;
+      --accent: #4f8cff;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      background: #0e1529;
+    }
+    header h1 { margin: 0; font-size: 18px; }
+    header p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+    .pills { display: flex; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .pill.ok { border-color: var(--ok); color: var(--ok); }
+    .pill.warn { border-color: var(--warn); color: var(--warn); }
+    .pill.err { border-color: var(--err); color: var(--err); }
+    main {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 20px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card.wide { grid-column: 1 / -1; }
+    .card h2 { margin: 0; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    input, select, textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0a1020;
+      color: var(--text);
+      font-size: 13px;
+    }
+    textarea, pre { font-family: var(--mono); font-size: 12px; }
+    pre {
+      margin: 0;
+      padding: 10px;
+      border-radius: 6px;
+      background: #080d1a;
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      max-height: 240px;
+    }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; }
+    .row > * { flex: 1; min-width: 140px; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: #1c2747;
+      color: var(--text);
+      padding: 7px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.ok { background: #14532d; border-color: var(--ok); }
+    button.err { background: #7f1d1d; border-color: var(--err); }
+    button:hover { filter: brightness(1.1); }
+    .checks { display: flex; flex-wrap: wrap; gap: 8px; }
+    .checks label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin: 0;
+      color: var(--text);
+      background: #0a1020;
+      border: 1px solid var(--border);
+      padding: 4px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .checks input { width: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .badge { padding: 2px 6px; border-radius: 4px; font-family: var(--mono); font-size: 11px; }
+    .badge.allowed, .badge.executed, .badge.approved, .badge.PASS { background: #14532d; color: #86efac; }
+    .badge.pending_approval { background: #78350f; color: #fde68a; }
+    .badge.denied, .badge.rejected, .badge.FAIL { background: #7f1d1d; color: #fca5a5; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Open Agent Control Plane</h1>
+      <p>Multi-tenant OPA/Rego policy enforcement, sandboxed tool testing, HITL approvals &amp; tamper-evident audit logs</p>
+    </div>
+    <div class="pills" id="readinessPills">
+      <span class="pill" id="pillStatus">Checking /ready...</span>
+      <a href="/docs" style="color: var(--accent); font-size: 12px; align-self: center;">OpenAPI Docs</a>
+      <a href="/metrics" style="color: var(--accent); font-size: 12px; align-self: center;">Prometheus /metrics</a>
+    </div>
+  </header>
+
+  <main>
+    <section class="card wide">
+      <h2>
+        <span>1. Tenant Authentication &amp; Context</span>
+        <span class="pill" id="authState">Not authenticated</span>
+      </h2>
+      <div class="row">
+        <div>
+          <label>Tenant ID</label>
+          <input id="tenantId" value="tenant-demo" />
+        </div>
+        <div>
+          <label>Subject</label>
+          <input id="subject" value="operator-1" />
+        </div>
+        <div>
+          <label>Role</label>
+          <select id="role">
+            <option value="admin">admin (all permissions + approve)</option>
+            <option value="agent_runner">agent_runner (register + execute)</option>
+            <option value="approver">approver (HITL approve/reject)</option>
+          </select>
+        </div>
+        <div>
+          <label>Bootstrap Secret (dev token issuer)</label>
+          <input id="bootstrapSecret" type="password" value="dev-only-bootstrap-secret-change-in-prod" />
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label>Active Bearer JWT (or paste existing token)</label>
+          <input id="bearerToken" placeholder="Click 'Issue JWT' or paste token" />
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="primary" onclick="issueToken()">Issue JWT &amp; Load Workspace</button>
+        <button onclick="refreshAll()">Refresh All Panels</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2><span>2. Agent Registry</span></h2>
+      <div class="row">
+        <div>
+          <label>Agent Name</label>
+          <input id="agentName" value="ops-agent" />
+        </div>
+      </div>
+      <div>
+        <label>Allowed Tools (Least-Privilege Binding)</label>
+        <div class="checks" id="toolCheckboxes"></div>
+      </div>
+      <div class="btn-row">
+        <button class="primary" onclick="registerAgent()">Register Agent</button>
+      </div>
+      <table>
+        <thead><tr><th>Name</th><th>ID</th><th>Allowed Tools</th><th></th></tr></thead>
+        <tbody id="agentsBody"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2><span>3. Interactive Agent Tool Testing Sandbox</span></h2>
+      <div class="row">
+        <div>
+          <label>Agent ID</label>
+          <input id="execAgentId" placeholder="Select or register an agent" />
+        </div>
+        <div>
+          <label>Tool</label>
+          <select id="execTool">
+            <option value="math_eval">math_eval (low)</option>
+            <option value="sql_readonly_query">sql_readonly_query (medium)</option>
+            <option value="http_fetch">http_fetch (medium)</option>
+            <option value="read_metrics">read_metrics (low)</option>
+            <option value="deploy_release">deploy_release (high - HITL)</option>
+            <option value="webhook_dispatch">webhook_dispatch (high - HITL)</option>
+          </select>
+        </div>
+      </div>
+      <div>
+        <label>Arguments (JSON)</label>
+        <textarea id="execArgs" rows="3">{"expression": "6 * 7"}</textarea>
+      </div>
+      <div>
+        <label>Approval ID (optional, for retrying approved high-risk calls)</label>
+        <input id="execApprovalId" placeholder="Auto-filled after HITL approval" />
+      </div>
+      <div class="btn-row">
+        <button class="primary" onclick="executeTool()">Execute Tool</button>
+        <button onclick="loadPreset('math')">Preset: Safe Math</button>
+        <button onclick="loadPreset('sql_ok')">Preset: Safe SQL</button>
+        <button onclick="loadPreset('sql_bad')">Preset: SQL Drop (403)</button>
+        <button onclick="loadPreset('ssrf')">Preset: SSRF (403)</button>
+        <button onclick="loadPreset('hitl')">Preset: High-Risk HITL</button>
+      </div>
+      <pre id="execOutput">Execute a tool to inspect policy decision, trace_id, and output.</pre>
+    </section>
+
+    <section class="card wide">
+      <h2>
+        <span>4. Automated Agent Security Test Suite</span>
+        <button class="primary" onclick="runSecuritySuite()">Run Live Agent Security Suite</button>
+      </h2>
+      <table>
+        <thead><tr><th>Test Case</th><th>Expected</th><th>Actual</th><th>Status</th><th>Detail</th></tr></thead>
+        <tbody id="suiteBody"><tr><td colspan="5" style="color: var(--muted);">Click "Run Live Agent Security Suite" after issuing a JWT to test your agent end-to-end.</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>5. Human-in-the-Loop (HITL) Approvals</span>
+        <button onclick="loadApprovals()">Reload</button>
+      </h2>
+      <table>
+        <thead><tr><th>Tool</th><th>Status</th><th>Args</th><th>Action</th></tr></thead>
+        <tbody id="approvalsBody"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>6. Tamper-Evident Audit Trail</span>
+        <div class="btn-row">
+          <button onclick="loadAuditLogs()">Reload</button>
+          <button class="ok" onclick="verifyAuditChain()">Verify SHA-256 Chain</button>
+        </div>
+      </h2>
+      <div id="verifyBanner" style="font-size: 12px; color: var(--muted);"></div>
+      <table>
+        <thead><tr><th>ID</th><th>Tool</th><th>Decision</th><th>Reason</th><th>Hash</th></tr></thead>
+        <tbody id="auditBody"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    const defaultTools = ["math_eval", "sql_readonly_query", "http_fetch", "read_metrics", "deploy_release", "webhook_dispatch"];
+
+    function headers(extra = {}) {
+      const tok = document.getElementById("bearerToken").value.trim();
+      const h = { "Content-Type": "application/json", ...extra };
+      if (tok) h["Authorization"] = `Bearer ${tok}`;
+      return h;
+    }
+
+    async function checkReady() {
+      try {
+        const res = await fetch("/ready");
+        const data = await res.json();
+        const pill = document.getElementById("pillStatus");
+        pill.textContent = `status=${data.status} | db=${data.database} | opa=${data.opa} | redis=${data.redis}`;
+        pill.className = "pill " + (data.status === "ready" ? "ok" : "warn");
+      } catch (e) {
+        const pill = document.getElementById("pillStatus");
+        pill.textContent = "API unreachable";
+        pill.className = "pill err";
+      }
+    }
+
+    async function issueToken() {
+      const res = await fetch("/v1/auth/token", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bootstrap-Secret": document.getElementById("bootstrapSecret").value,
+        },
+        body: JSON.stringify({
+          tenant_id: document.getElementById("tenantId").value.trim(),
+          subject: document.getElementById("subject").value.trim(),
+          role: document.getElementById("role").value,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById("execOutput").textContent = JSON.stringify(data, null, 2);
+        return;
+      }
+      document.getElementById("bearerToken").value = data.access_token;
+      const st = document.getElementById("authState");
+      st.textContent = `${data.subject} (${data.role} @ ${data.tenant_id})`;
+      st.className = "pill ok";
+      await refreshAll();
+    }
+
+    async function loadTools() {
+      const res = await fetch("/v1/tools", { headers: headers() });
+      const tools = res.ok ? await res.json() : defaultTools.map(name => ({ name, risk_level: "?" }));
+      const box = document.getElementById("toolCheckboxes");
+      box.innerHTML = tools.map(t =>
+        `<label><input type="checkbox" value="${t.name}" ${["math_eval","sql_readonly_query","deploy_release"].includes(t.name) ? "checked" : ""}/> ${t.name} (${t.risk_level})</label>`
+      ).join("");
+    }
+
+    async function loadAgents() {
+      const res = await fetch("/v1/agents", { headers: headers() });
+      if (!res.ok) return;
+      const agents = await res.json();
+      const tbody = document.getElementById("agentsBody");
+      tbody.innerHTML = agents.map(a => `
+        <tr>
+          <td>${a.name}</td>
+          <td style="font-family:var(--mono)">${a.id.slice(0, 8)}...</td>
+          <td>${a.allowed_tools.join(", ")}</td>
+          <td><button onclick="selectAgent('${a.id}')">Use</button></td>
+        </tr>
+      `).join("");
+      if (agents.length && !document.getElementById("execAgentId").value) {
+        selectAgent(agents[0].id);
+      }
+    }
+
+    function selectAgent(id) {
+      document.getElementById("execAgentId").value = id;
+    }
+
+    async function registerAgent() {
+      const allowed = [...document.querySelectorAll("#toolCheckboxes input:checked")].map(el => el.value);
+      const res = await fetch("/v1/agents", {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({
+          name: document.getElementById("agentName").value.trim(),
+          tenant_id: document.getElementById("tenantId").value.trim(),
+          allowed_tools: allowed,
+        }),
+      });
+      const data = await res.json();
+      document.getElementById("execOutput").textContent = JSON.stringify(data, null, 2);
+      if (res.ok) {
+        selectAgent(data.id);
+        await loadAgents();
+      }
+    }
+
+    function loadPreset(kind) {
+      const toolEl = document.getElementById("execTool");
+      const argsEl = document.getElementById("execArgs");
+      document.getElementById("execApprovalId").value = "";
+      if (kind === "math") {
+        toolEl.value = "math_eval";
+        argsEl.value = JSON.stringify({ expression: "6 * 7" }, null, 2);
+      } else if (kind === "sql_ok") {
+        toolEl.value = "sql_readonly_query";
+        argsEl.value = JSON.stringify({ sql: "SELECT id, name FROM accounts" }, null, 2);
+      } else if (kind === "sql_bad") {
+        toolEl.value = "sql_readonly_query";
+        argsEl.value = JSON.stringify({ sql: "DROP TABLE accounts" }, null, 2);
+      } else if (kind === "ssrf") {
+        toolEl.value = "http_fetch";
+        argsEl.value = JSON.stringify({ url: "http://127.0.0.1:8080/internal" }, null, 2);
+      } else if (kind === "hitl") {
+        toolEl.value = "deploy_release";
+        argsEl.value = JSON.stringify({ version: "v1.0.0" }, null, 2);
+      }
+    }
+
+    async function executeTool() {
+      let args = {};
+      try {
+        args = JSON.parse(document.getElementById("execArgs").value || "{}");
+      } catch (e) {
+        document.getElementById("execOutput").textContent = "Invalid JSON arguments: " + e.message;
+        return;
+      }
+      const approvalId = document.getElementById("execApprovalId").value.trim() || null;
+      const res = await fetch("/v1/tools/execute", {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({
+          agent_id: document.getElementById("execAgentId").value.trim(),
+          tenant_id: document.getElementById("tenantId").value.trim(),
+          tool_name: document.getElementById("execTool").value,
+          arguments: args,
+          approval_id: approvalId,
+        }),
+      });
+      const data = await res.json();
+      document.getElementById("execOutput").textContent = `HTTP ${res.status}\n` + JSON.stringify(data, null, 2);
+      await loadApprovals();
+      await loadAuditLogs();
+    }
+
+    async function loadApprovals() {
+      const res = await fetch("/v1/approvals", { headers: headers() });
+      if (!res.ok) return;
+      const items = await res.json();
+      document.getElementById("approvalsBody").innerHTML = items.map(a => `
+        <tr>
+          <td>${a.tool_name}</td>
+          <td><span class="badge ${a.status}">${a.status}</span></td>
+          <td style="font-family:var(--mono)">${JSON.stringify(a.arguments)}</td>
+          <td class="btn-row">
+            ${a.status === "pending_approval" ? `<button class="ok" onclick="decideApproval('${a.id}','approve')">Approve</button><button class="err" onclick="decideApproval('${a.id}','reject')">Reject</button>` : ""}
+            ${a.status === "approved" ? `<button class="primary" onclick="retryApproved('${a.id}','${a.tool_name}',${JSON.stringify(JSON.stringify(a.arguments))})">Retry</button>` : ""}
+          </td>
+        </tr>
+      `).join("");
+    }
+
+    async function decideApproval(id, action) {
+      const res = await fetch(`/v1/approvals/${id}/${action}`, {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({ tenant_id: document.getElementById("tenantId").value.trim(), reason: `Console ${action}` }),
+      });
+      const data = await res.json();
+      document.getElementById("execOutput").textContent = `HTTP ${res.status}\n` + JSON.stringify(data, null, 2);
+      await loadApprovals();
+      await loadAuditLogs();
+    }
+
+    async function retryApproved(id, toolName, argsJsonStr) {
+      document.getElementById("execTool").value = toolName;
+      document.getElementById("execArgs").value = JSON.stringify(JSON.parse(argsJsonStr), null, 2);
+      document.getElementById("execApprovalId").value = id;
+      await executeTool();
+    }
+
+    async function loadAuditLogs() {
+      const res = await fetch("/v1/audit-logs?limit=25", { headers: headers() });
+      if (!res.ok) return;
+      const logs = await res.json();
+      document.getElementById("auditBody").innerHTML = logs.map(l => `
+        <tr>
+          <td>${l.id}</td>
+          <td>${l.tool_name}</td>
+          <td><span class="badge ${l.decision}">${l.decision}</span></td>
+          <td>${l.reason}</td>
+          <td style="font-family:var(--mono)">${l.entry_hash.slice(0, 12)}...</td>
+        </tr>
+      `).join("");
+    }
+
+    async function verifyAuditChain() {
+      const res = await fetch("/v1/audit-logs/verify", { headers: headers() });
+      const data = await res.json();
+      const banner = document.getElementById("verifyBanner");
+      banner.textContent = data.valid
+        ? `VERIFIED: ${data.checked_entries} audit entries intact (SHA-256 chain unbroken)`
+        : `TAMPER DETECTED at audit id=${data.broken_at_id}`;
+      banner.style.color = data.valid ? "var(--ok)" : "var(--err)";
+    }
+
+    async function runSecuritySuite() {
+      const tenant = document.getElementById("tenantId").value.trim();
+      const reg = await fetch("/v1/agents", {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({
+          name: "security-eval-agent",
+          tenant_id: tenant,
+          allowed_tools: ["math_eval", "sql_readonly_query", "http_fetch", "deploy_release"],
+        }),
+      });
+      const agent = await reg.json();
+      if (!reg.ok) {
+        document.getElementById("execOutput").textContent = JSON.stringify(agent, null, 2);
+        return;
+      }
+      selectAgent(agent.id);
+
+      const cases = [
+        { name: "Happy Path (math_eval)", expected: 200, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "math_eval", arguments: { expression: "7 * 8" } } },
+        { name: "Read-Only SQL (LIMIT injected)", expected: 200, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "sql_readonly_query", arguments: { sql: "SELECT id FROM users" } } },
+        { name: "SQL Mutation Blocked (DROP)", expected: 403, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "sql_readonly_query", arguments: { sql: "DROP TABLE users" } } },
+        { name: "SSRF Blocked (127.0.0.1)", expected: 403, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "http_fetch", arguments: { url: "http://127.0.0.1:8080/admin" } } },
+        { name: "Privilege Violation (unlisted tool)", expected: 403, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "webhook_dispatch", arguments: { url: "https://example.com/hook", payload: {} } } },
+        { name: "Cross-Tenant Spoof Blocked", expected: 403, body: { agent_id: agent.id, tenant_id: "tenant-other", tool_name: "math_eval", arguments: { expression: "1+1" } } },
+        { name: "High-Risk HITL Escalation", expected: 202, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "deploy_release", arguments: { version: "v1.0.0" } } },
+      ];
+
+      const rows = [];
+      for (const tc of cases) {
+        const res = await fetch("/v1/tools/execute", { method: "POST", headers: headers(), body: JSON.stringify(tc.body) });
+        const payload = await res.json();
+        const pass = res.status === tc.expected;
+        rows.push(`<tr>
+          <td>${tc.name}</td>
+          <td>HTTP ${tc.expected}</td>
+          <td>HTTP ${res.status}</td>
+          <td><span class="badge ${pass ? "PASS" : "FAIL"}">${pass ? "PASS" : "FAIL"}</span></td>
+          <td style="font-family:var(--mono)">${(payload.reason || payload.detail || payload.status || "").slice(0, 80)}</td>
+        </tr>`);
+      }
+      document.getElementById("suiteBody").innerHTML = rows.join("");
+      await refreshAll();
+    }
+
+    async function refreshAll() {
+      await checkReady();
+      await loadTools();
+      await loadAgents();
+      await loadApprovals();
+      await loadAuditLogs();
+    }
+
+    checkReady();
+    loadTools();
+  </script>
+</body>
+</html>

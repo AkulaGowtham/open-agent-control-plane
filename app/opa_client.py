@@ -196,6 +196,19 @@ class ControlPlaneService:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant agent access denied")
         return agent
 
+    async def list_agents(self, tenant_id: str) -> list[Agent]:
+        """List registered agents scoped to a tenant."""
+        stmt = select(Agent).where(Agent.tenant_id == tenant_id).order_by(desc(Agent.created_at))
+        return list((await self.db.scalars(stmt)).all())
+
+    async def list_approvals(self, tenant_id: str, status_filter: str | None = None) -> list[ApprovalRequest]:
+        """List HITL approval requests scoped to a tenant."""
+        stmt = select(ApprovalRequest).where(ApprovalRequest.tenant_id == tenant_id)
+        if status_filter:
+            stmt = stmt.where(ApprovalRequest.status == status_filter)
+        stmt = stmt.order_by(desc(ApprovalRequest.created_at)).limit(100)
+        return list((await self.db.scalars(stmt)).all())
+
     async def _record_audit(
         self,
         *,

@@ -35,6 +35,9 @@ Issues = "https://github.com/AkulaGowtham/open-agent-control-plane/issues"
 [tool.setuptools.packages.find]
 include = ["app*", "oacp_sdk*"]
 
+[tool.setuptools.package-data]
+app = ["static/*.html"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

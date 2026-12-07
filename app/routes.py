@@ -1,5 +1,6 @@
 """Thin HTTP route handlers for the Open Agent Control Plane."""
 
+from pathlib import Path
 from typing import Annotated
 
 import redis.asyncio as aioredis
@@ -13,7 +14,7 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -47,6 +48,13 @@ from app.schemas import (
 )
 
 router = APIRouter()
+STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
+
+
+@router.get("/", response_class=HTMLResponse, include_in_schema=False)
+async def console_ui() -> HTMLResponse:
+    """Serve the interactive Control Plane & Agent Testing Console."""
+    return HTMLResponse(content=STATIC_INDEX.read_text(encoding="utf-8"))
 
 
 async def get_db(request: Request):
@@ -198,6 +206,16 @@ async def register_agent(
     return AgentResponse.model_validate(agent)
 
 
+@router.get("/v1/agents", response_model=list[AgentResponse], tags=["agents"])
+async def list_agents(
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    service: Annotated[ControlPlaneService, Depends(get_service)],
+) -> list[AgentResponse]:
+    """List registered agents scoped to the authenticated tenant."""
+    agents = await service.list_agents(tenant_id=principal.tenant_id)
+    return [AgentResponse.model_validate(a) for a in agents]
+
+
 @router.get("/v1/agents/{agent_id}", response_model=AgentResponse, tags=["agents"])
 async def get_agent(
     agent_id: str,
@@ -219,6 +237,17 @@ async def execute_tool(
     """Evaluate OPA authorization, validate tool schema, and execute or escalate."""
     code, body = await service.execute_tool(payload, principal=principal, idempotency_key=idempotency_key)
     return JSONResponse(status_code=code, content=body)
+
+
+@router.get("/v1/approvals", response_model=list[ApprovalResponse], tags=["approvals"])
+async def list_approvals(
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    service: Annotated[ControlPlaneService, Depends(get_service)],
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+) -> list[ApprovalResponse]:
+    """List HITL approval requests scoped to the authenticated tenant."""
+    approvals = await service.list_approvals(tenant_id=principal.tenant_id, status_filter=status_filter)
+    return [ApprovalResponse.model_validate(a) for a in approvals]
 
 
 @router.post("/v1/approvals/{approval_id}/approve", response_model=ApprovalResponse, tags=["approvals"])

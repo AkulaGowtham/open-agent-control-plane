@@ -24,6 +24,7 @@ from app.models import AuditLog, Base
 from app.opa_client import OPAClient, OPADecision
 from app.routes import get_opa_client
 from app.tool_executor import seed_default_tools
+from benchmarks.agent_security_eval import run_security_eval
 from oacp_sdk import ControlPlaneClient, ControlPlaneDeniedError, PendingApprovalError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -605,3 +606,42 @@ async def test_live_integration_postgres_opa_redis():
             assert executed["status"] == "executed"
             verify = await sdk.verify_audit_chain()
             assert verify["valid"] is True
+
+
+@pytest.mark.asyncio
+async def test_console_ui_agents_and_approvals_endpoints(client):
+    ac, _, _ = client
+    ui = await ac.get("/")
+    assert ui.status_code == 200
+    assert "Open Agent Control Plane" in ui.text
+
+    agent_id = await _register_agent(ac, "tenant-a", ["deploy_release"])
+    headers = _auth_headers("tenant-a", role="agent_runner")
+
+    agents_resp = await ac.get("/v1/agents", headers=headers)
+    assert agents_resp.status_code == 200
+    assert any(a["id"] == agent_id for a in agents_resp.json())
+
+    pending = await ac.post(
+        "/v1/tools/execute",
+        json={
+            "agent_id": agent_id,
+            "tenant_id": "tenant-a",
+            "tool_name": "deploy_release",
+            "arguments": {"version": "v1.0.1"},
+        },
+        headers=headers,
+    )
+    assert pending.status_code == 202
+
+    approvals_resp = await ac.get("/v1/approvals", params={"status": "pending_approval"}, headers=headers)
+    assert approvals_resp.status_code == 200
+    assert len(approvals_resp.json()) == 1
+    assert approvals_resp.json()[0]["tool_name"] == "deploy_release"
+
+
+@pytest.mark.asyncio
+async def test_agent_security_eval_harness():
+    report = await run_security_eval(base_url=None)
+    assert report["all_passed"] is True
+    assert report["passed"] == 8
