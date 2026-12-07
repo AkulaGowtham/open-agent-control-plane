@@ -39,7 +39,8 @@ services:
   api:
     build: .
     env_file:
-      - .env.example
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: postgresql+asyncpg://controlplane:controlplane@postgres:5432/controlplane
       AUTO_CREATE_TABLES: "false"
