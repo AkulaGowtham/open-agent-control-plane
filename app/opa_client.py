@@ -1,15 +1,19 @@
 """OPA policy client, tamper-evident audit chaining, and control-plane service."""
 
+import asyncio
 import hashlib
 import json
 import logging
+import weakref
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 from fastapi import HTTPException, status
 from prometheus_client import Counter, Histogram
-from sqlalchemy import asc, desc, select
+from sqlalchemy import asc, desc, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import Principal, generate_api_key
@@ -44,6 +48,20 @@ OPA_LATENCY_SECONDS = Histogram(
     "control_plane_opa_latency_seconds",
     "Latency of OPA policy evaluation calls",
 )
+_SQLITE_AUDIT_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_sqlite_lock(bind_id: int) -> asyncio.Lock:
+    """Return a loop-scoped asyncio.Lock serializing SQLite writes per engine."""
+    loop = asyncio.get_running_loop()
+    locks = _SQLITE_AUDIT_LOCKS.setdefault(loop, {})
+    lock = locks.get(bind_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[bind_id] = lock
+    return lock
 
 
 @dataclass(frozen=True)
@@ -250,7 +268,28 @@ class ControlPlaneService:
                 entry_hash=entry_hash,
             )
         )
+        await self.db.flush()
         POLICY_DECISIONS_TOTAL.labels(decision=decision, risk_level=risk_level).inc()
+
+    @asynccontextmanager
+    async def _serialized_audit_tx(self, tenant_id: str) -> AsyncIterator[None]:
+        """Serialize prev_hash read -> entry_hash write -> commit per tenant to prevent chain forks."""
+        bind = self.db.get_bind()
+        dialect = bind.dialect.name
+        if dialect == "postgresql":
+            await self.db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('audit_chain'), hashtext(:tenant_id))"),
+                {"tenant_id": tenant_id},
+            )
+            yield
+            return
+
+        lock = _get_sqlite_lock(id(bind))
+        async with lock:
+            # Close any stale DEFERRED read transaction before reading the latest chain head.
+            if self.db.in_transaction() and not self.db.new and not self.db.dirty and not self.db.deleted:
+                await self.db.rollback()
+            yield
 
     async def _save_idempotency(
         self,
@@ -284,17 +323,18 @@ class ControlPlaneService:
         request_hash = _hash_payload(payload)
 
         if payload.tenant_id != principal.tenant_id:
-            await self._record_audit(
-                trace_id=trace_id,
-                agent_id=payload.agent_id,
-                tenant_id=payload.tenant_id,
-                actor=principal.subject,
-                tool_name=payload.tool_name,
-                risk_level="high",
-                decision="denied",
-                reason="principal_tenant_mismatch",
-            )
-            await self.db.commit()
+            async with self._serialized_audit_tx(payload.tenant_id):
+                await self._record_audit(
+                    trace_id=trace_id,
+                    agent_id=payload.agent_id,
+                    tenant_id=payload.tenant_id,
+                    actor=principal.subject,
+                    tool_name=payload.tool_name,
+                    risk_level="high",
+                    decision="denied",
+                    reason="principal_tenant_mismatch",
+                )
+                await self.db.commit()
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Tool execution denied: principal_tenant_mismatch",
@@ -373,98 +413,103 @@ class ControlPlaneService:
         opa_decision = await self.opa_client.evaluate(opa_input)
 
         if opa_decision.require_approval:
-            pending = ApprovalRequest(
-                agent_id=agent.id,
-                tenant_id=payload.tenant_id,
-                tool_name=payload.tool_name,
-                arguments=payload.arguments,
-                risk_level=risk_level,
-                status="pending_approval",
-                reason=opa_decision.reason,
-            )
-            self.db.add(pending)
-            await self.db.flush()
-            await self._record_audit(
-                trace_id=trace_id,
-                agent_id=agent.id,
-                tenant_id=payload.tenant_id,
-                actor=principal.subject,
-                tool_name=payload.tool_name,
-                risk_level=risk_level,
-                decision="pending_approval",
-                reason=opa_decision.reason,
-            )
-            body = ToolExecuteResponse(
-                status="pending_approval",
-                trace_id=trace_id,
-                decision="pending_approval",
-                reason=opa_decision.reason,
-                approval_id=pending.id,
-            ).model_dump()
-            await self._save_idempotency(
-                tenant_id=payload.tenant_id,
-                idempotency_key=idempotency_key,
-                request_hash=request_hash,
-                status_code=status.HTTP_202_ACCEPTED,
-                response_body=body,
-            )
-            await self.db.commit()
+            async with self._serialized_audit_tx(payload.tenant_id):
+                pending = ApprovalRequest(
+                    agent_id=payload.agent_id,
+                    tenant_id=payload.tenant_id,
+                    tool_name=payload.tool_name,
+                    arguments=payload.arguments,
+                    risk_level=risk_level,
+                    status="pending_approval",
+                    reason=opa_decision.reason,
+                )
+                self.db.add(pending)
+                await self.db.flush()
+                await self._record_audit(
+                    trace_id=trace_id,
+                    agent_id=payload.agent_id,
+                    tenant_id=payload.tenant_id,
+                    actor=principal.subject,
+                    tool_name=payload.tool_name,
+                    risk_level=risk_level,
+                    decision="pending_approval",
+                    reason=opa_decision.reason,
+                )
+                body = ToolExecuteResponse(
+                    status="pending_approval",
+                    trace_id=trace_id,
+                    decision="pending_approval",
+                    reason=opa_decision.reason,
+                    approval_id=pending.id,
+                ).model_dump()
+                await self._save_idempotency(
+                    tenant_id=payload.tenant_id,
+                    idempotency_key=idempotency_key,
+                    request_hash=request_hash,
+                    status_code=status.HTTP_202_ACCEPTED,
+                    response_body=body,
+                )
+                await self.db.commit()
             return status.HTTP_202_ACCEPTED, body
 
         if not opa_decision.allow:
-            await self._record_audit(
-                trace_id=trace_id,
-                agent_id=agent.id,
-                tenant_id=payload.tenant_id,
-                actor=principal.subject,
-                tool_name=payload.tool_name,
-                risk_level=risk_level,
-                decision="denied",
-                reason=opa_decision.reason,
-            )
-            await self._save_idempotency(
-                tenant_id=payload.tenant_id,
-                idempotency_key=idempotency_key,
-                request_hash=request_hash,
-                status_code=status.HTTP_403_FORBIDDEN,
-                response_body={"detail": f"Tool execution denied: {opa_decision.reason}"},
-            )
-            await self.db.commit()
+            async with self._serialized_audit_tx(payload.tenant_id):
+                await self._record_audit(
+                    trace_id=trace_id,
+                    agent_id=payload.agent_id,
+                    tenant_id=payload.tenant_id,
+                    actor=principal.subject,
+                    tool_name=payload.tool_name,
+                    risk_level=risk_level,
+                    decision="denied",
+                    reason=opa_decision.reason,
+                )
+                await self._save_idempotency(
+                    tenant_id=payload.tenant_id,
+                    idempotency_key=idempotency_key,
+                    request_hash=request_hash,
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    response_body={"detail": f"Tool execution denied: {opa_decision.reason}"},
+                )
+                await self.db.commit()
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Tool execution denied: {opa_decision.reason}",
             )
 
         output = await execute_sandboxed_tool(payload.tool_name, payload.arguments, timeout_seconds=timeout_seconds)
-        if approval is not None and approval.status == "approved":
-            approval.status = "executed"
+        async with self._serialized_audit_tx(payload.tenant_id):
+            if payload.approval_id:
+                current_approval = await self.db.get(ApprovalRequest, payload.approval_id)
+                if current_approval is not None and current_approval.status == "approved":
+                    current_approval.status = "executed"
 
-        await self._record_audit(
-            trace_id=trace_id,
-            agent_id=agent.id,
-            tenant_id=payload.tenant_id,
-            actor=principal.subject,
-            tool_name=payload.tool_name,
-            risk_level=risk_level,
-            decision="allowed",
-            reason=opa_decision.reason,
-        )
-        body = ToolExecuteResponse(
-            status="executed",
-            trace_id=trace_id,
-            decision="allowed",
-            reason=opa_decision.reason,
-            approval_id=approval.id if approval else None,
-            output=output,
-        ).model_dump()
-        await self._save_idempotency(
-            tenant_id=payload.tenant_id,
-            idempotency_key=idempotency_key,
-            request_hash=request_hash,
-            status_code=status.HTTP_200_OK,
-            response_body=body,
-        )
-        await self.db.commit()
+            await self._record_audit(
+                trace_id=trace_id,
+                agent_id=payload.agent_id,
+                tenant_id=payload.tenant_id,
+                actor=principal.subject,
+                tool_name=payload.tool_name,
+                risk_level=risk_level,
+                decision="allowed",
+                reason=opa_decision.reason,
+            )
+            body = ToolExecuteResponse(
+                status="executed",
+                trace_id=trace_id,
+                decision="allowed",
+                reason=opa_decision.reason,
+                approval_id=payload.approval_id,
+                output=output,
+            ).model_dump()
+            await self._save_idempotency(
+                tenant_id=payload.tenant_id,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+                status_code=status.HTTP_200_OK,
+                response_body=body,
+            )
+            await self.db.commit()
         return status.HTTP_200_OK, body
 
     async def decide_approval(
@@ -475,32 +520,36 @@ class ControlPlaneService:
         principal: Principal,
     ) -> ApprovalRequest:
         """Transition a pending HITL approval request enforcing tenant & approver RBAC."""
-        approval = await self.db.get(ApprovalRequest, approval_id)
-        if approval is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
-        if approval.tenant_id != principal.tenant_id or payload.tenant_id != principal.tenant_id:
+        if payload.tenant_id != principal.tenant_id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant approval forbidden")
-        if approval.status != "pending_approval":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Approval request is already '{approval.status}'",
-            )
 
-        approval.status = new_status
-        approval.approved_by = principal.subject
-        approval.reason = payload.reason
-        await self._record_audit(
-            trace_id=trace_id_ctx.get(),
-            agent_id=approval.agent_id,
-            tenant_id=approval.tenant_id,
-            actor=principal.subject,
-            tool_name=approval.tool_name,
-            risk_level=approval.risk_level,
-            decision=new_status,
-            reason=f"hitl_{new_status}_by_{principal.subject}",
-        )
-        await self.db.commit()
-        await self.db.refresh(approval)
+        async with self._serialized_audit_tx(principal.tenant_id):
+            approval = await self.db.get(ApprovalRequest, approval_id)
+            if approval is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+            if approval.tenant_id != principal.tenant_id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant approval forbidden")
+            if approval.status != "pending_approval":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Approval request is already '{approval.status}'",
+                )
+
+            approval.status = new_status
+            approval.approved_by = principal.subject
+            approval.reason = payload.reason
+            await self._record_audit(
+                trace_id=trace_id_ctx.get(),
+                agent_id=approval.agent_id,
+                tenant_id=approval.tenant_id,
+                actor=principal.subject,
+                tool_name=approval.tool_name,
+                risk_level=approval.risk_level,
+                decision=new_status,
+                reason=f"hitl_{new_status}_by_{principal.subject}",
+            )
+            await self.db.commit()
+            await self.db.refresh(approval)
         return approval
 
     async def list_audit_logs(self, tenant_id: str, agent_id: str | None = None, limit: int = 50) -> list[AuditLog]:
