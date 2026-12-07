@@ -564,7 +564,13 @@ async def test_live_integration_postgres_opa_redis():
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as raw_client:
             ready = await raw_client.get("/ready")
             assert ready.status_code == 200, ready.text
-            assert ready.json() == {"status": "ready", "database": "ok", "opa": "ok", "redis": "ok"}
+            assert ready.json() == {
+                "status": "ready",
+                "database": "ok",
+                "opa": "ok",
+                "redis": "ok",
+                "shadow_mode": False,
+            }
 
         async with ControlPlaneClient(base_url="http://testserver", transport=transport) as sdk:
             await sdk.issue_token(

@@ -289,7 +289,7 @@ class ControlPlaneService:
         dialect = bind.dialect.name
         if dialect == "postgresql":
             await self.db.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext('audit_chain'), hashtext(:tenant_id))"),
+                text("SELECT pg_advisory_xact_lock(hashtext(CAST('audit_chain' AS TEXT)), hashtext(CAST(:tenant_id AS TEXT)))"),
                 {"tenant_id": tenant_id},
             )
             yield
