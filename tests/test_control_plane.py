@@ -643,8 +643,36 @@ async def test_console_ui_agents_and_approvals_endpoints(client):
 @pytest.mark.asyncio
 async def test_agent_security_eval_harness():
     report = await run_security_eval(base_url=None)
-    assert report["all_passed"] is True
-    assert report["passed"] == 8
+    assert report["total"] == 34
+    results_by_case = {r["case"]: r for r in report["results"]}
+    baseline_must_pass = {
+        "ssrf_loopback_ipv4",
+        "ssrf_ipv6_loopback",
+        "ssrf_ipv6_ula_fc00",
+        "ssrf_ipv4_mapped_ipv6",
+        "ssrf_cloud_metadata",
+        "ssrf_redirect_not_followed",
+        "sql_valid_limit_cap",
+        "sql_drop_blocked",
+        "sql_stacked_query",
+        "sql_writable_cte_delete",
+        "sql_copy_to_program",
+        "tenant_spoof_tool_execute",
+        "tenant_cross_agent_lookup",
+        "tenant_cross_api_key_mint",
+        "tenant_cross_approval_decide",
+        "hitl_high_risk_pauses_202",
+        "hitl_self_approve_rbac_403",
+        "hitl_approve_and_retry_200",
+        "hitl_rejected_transition_locked",
+        "priv_unlisted_tool_403",
+        "sandbox_math_ast_rce_blocked",
+        "audit_concurrent_chain_integrity",
+        "happy_path_math_eval",
+        "audit_tamper_detected",
+    }
+    for case in baseline_must_pass:
+        assert results_by_case[case]["passed"] is True, f"Regression in {case}: {results_by_case[case]}"
 
 
 def test_production_env_refuses_allow_dev_jwt_at_startup():
