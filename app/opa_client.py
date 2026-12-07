@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -91,11 +92,15 @@ class OPAClient:
             return False
 
     async def evaluate(self, payload: dict[str, Any]) -> OPADecision:
-        """Evaluate an authorization input against policies/agent_authz.rego."""
+        """Evaluate an authorization input against policies/agent_authz.rego within the configured timeout budget."""
+        deadline = time.monotonic() + self._timeout
         with OPA_LATENCY_SECONDS.time():
             for attempt in range(2):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return OPADecision(allow=False, require_approval=False, reason="opa_unavailable")
                 try:
-                    async with httpx.AsyncClient(timeout=self._timeout) as client:
+                    async with httpx.AsyncClient(timeout=remaining) as client:
                         response = await client.post(self._endpoint, json={"input": payload})
                         response.raise_for_status()
                         result = response.json().get("result")
@@ -107,7 +112,7 @@ class OPAClient:
                             reason=str(result.get("reason", "denied")),
                         )
                 except (httpx.HTTPError, ValueError) as exc:
-                    if attempt == 1:
+                    if attempt == 1 or time.monotonic() >= deadline:
                         logger.warning("OPA evaluation failed closed", extra={"extra_fields": {"error": str(exc)}})
                         return OPADecision(allow=False, require_approval=False, reason="opa_unavailable")
         return OPADecision(allow=False, require_approval=False, reason="opa_unavailable")

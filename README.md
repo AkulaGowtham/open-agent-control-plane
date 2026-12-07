@@ -139,6 +139,21 @@ Generated directly by `python benchmarks/agent_security_eval.py --strict` agains
 
 ---
 
+## Load Test, Latency & OPA-Kill Resilience
+
+Measured locally against live single-worker `uvicorn` + live `opa` (`OPA_TIMEOUT_SECONDS=1.0`, SQLite with per-tenant serialized hash-chain commits) using `python benchmarks/load_test.py`:
+
+| Scenario | Requests / Concurrency | Achieved RPS | p50 Added Latency | p95 Added Latency | p99 Added Latency | Audit Chain Valid |
+|---|---|---|---|---|---|---|
+| Sequential `math_eval` | `50` / `c=1` | `15.5 rps` | `63.43 ms` | `78.93 ms` | `96.37 ms` | `Yes (60/60)` |
+| Concurrent same-tenant `math_eval` | `200` / `c=10` | `18.7 rps` | `523.95 ms` | `642.98 ms` | `749.57 ms` | `Yes (210/210)` |
+
+- **OPA Killed Mid-Run (`25` concurrent post-kill requests):** `100.0%` (`25/25`) failed closed with `HTTP 403 (Tool execution denied: opa_unavailable)`. Max denial latency across the 25-request burst was `2594.48 ms` (driven by Windows loopback TCP SYN connect refusal `~2s` + serialized audit commit; `OPAClient.evaluate` caps retries strictly inside `OPA_TIMEOUT_SECONDS=1.0`).
+- **Adoption Wedge (`SHADOW_MODE=true`):** Evaluates OPA and logs `shadow_allow` (`shadow:<would_decision>:<reason>`) in `audit_logs` + structured JSON logs without blocking execution.
+- Reproduce with `python benchmarks/load_test.py --requests 200 --concurrency 10` or with **k6** via `k6 run benchmarks/load_test.js`.
+
+---
+
 ## Local Development, OPA Policy Tests & `pytest`
 
 ```bash
