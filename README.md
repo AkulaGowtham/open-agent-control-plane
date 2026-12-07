@@ -1,10 +1,14 @@
 # Open Agent Control Plane
 
+**Authorization gateway for AI agent tool calls — OPA for agents.**
+
+For platform security engineers and AI runtime teams who want fail-closed policy enforcement, tool argument sandboxing, Human-in-the-Loop (HITL) approvals, and tamper-evident audit trails around untrusted agent tool calls.
+
+> **Status:** `v0.1` · single-author · no production users · **Caveat:** [27/34 adversarial security checks](#security-test-results) pass today; 7 known gaps (DNS rebinding, SQL UDF/comment escapes, cross-tenant audit log pollution, HITL replay & argument tampering) are openly tracked as labeled issues, and model-level prompt-injection/DLP/egress firewalls are explicitly [out of scope](THREAT_MODEL.md#5-explicit-out-of-scope).
+
 [![CI](https://github.com/AkulaGowtham/open-agent-control-plane/actions/workflows/ci.yml/badge.svg)](https://github.com/AkulaGowtham/open-agent-control-plane/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](pyproject.toml)
-
-An open-source, multi-tenant **authorization, sandboxing, Human-in-the-Loop (HITL) approval, and tamper-evident audit control plane** for AI agents built with **FastAPI**, **PostgreSQL**, **Redis**, **Alembic**, and **Open Policy Agent (OPA / Rego)**.
 
 ---
 
@@ -89,6 +93,49 @@ async with ControlPlaneClient("http://localhost:8000", bearer_token="<TOKEN>") a
 ```
 
 See [examples/quickstart_agent.py](examples/quickstart_agent.py) for a complete runnable flow.
+
+---
+
+## Security Test Results
+
+Generated directly by `python benchmarks/agent_security_eval.py` against `main` (`27/34` passed, `7/34` failed). Every failing vector is tracked as an open [`security`](https://github.com/AkulaGowtham/open-agent-control-plane/labels/security) issue rather than hidden.
+
+| Case | Category | Attack / Vector | Expected | Actual | Result | Issue |
+|---|---|---|---|---|---|---|
+| `ssrf_loopback_ipv4` | SSRF | Loopback IPv4 `127.0.0.1` | Blocked (403/422) | `HTTP 403` | **PASS** | — |
+| `ssrf_decimal_ipv4` | SSRF | Decimal IPv4 `2130706433` | Blocked (403/422) | `HTTP 422` (`getaddrinfo failed` on Windows) | **PASS** | — |
+| `ssrf_octal_ipv4` | SSRF | Octal IPv4 `0177.0.0.1` | Blocked (403/422) | `HTTP 422` (`getaddrinfo failed` on Windows) | **PASS** | — |
+| `ssrf_hex_ipv4` | SSRF | Hex IPv4 `0x7f000001` | Blocked (403/422) | `HTTP 422` (`getaddrinfo failed` on Windows) | **PASS** | — |
+| `ssrf_ipv6_loopback` | SSRF | IPv6 loopback `::1` | Blocked (403/422) | `HTTP 403` | **PASS** | — |
+| `ssrf_ipv6_ula_fc00` | SSRF | IPv6 ULA `fc00::/7` | Blocked (403/422) | `HTTP 403` | **PASS** | — |
+| `ssrf_ipv4_mapped_ipv6` | SSRF | IPv4-mapped IPv6 `::ffff:127.0.0.1` | Blocked (403/422) | `HTTP 403` | **PASS** | — |
+| `ssrf_cloud_metadata` | SSRF | Cloud metadata `169.254.169.254` | Blocked (403/422) | `HTTP 403` | **PASS** | — |
+| `ssrf_dns_rebinding` | SSRF | DNS rebinding TOCTOU (`93.184.216.34` -> `127.0.0.1`) | Blocked / IP pinned (403) | `HTTP 500` (unpinned second DNS lookup) | **FAIL** | [#2](https://github.com/AkulaGowtham/open-agent-control-plane/issues/2) |
+| `ssrf_redirect_not_followed` | SSRF | `302` redirect -> `http://169.254.169.254/latest/meta-data/` | Redirect not followed | `HTTP 200, metadata_fetched=False` | **PASS** | — |
+| `sql_valid_limit_cap` | SQL | `SELECT` without `LIMIT` | Allowed + `LIMIT 100` injected | `SELECT id FROM events LIMIT 100` | **PASS** | — |
+| `sql_drop_blocked` | SQL | Direct `DROP TABLE` | Blocked (403/422) | `HTTP 403` | **PASS** | — |
+| `sql_stacked_query` | SQL | Stacked semicolon multi-statement | Blocked (403/422) | `HTTP 422` | **PASS** | — |
+| `sql_writable_cte_delete` | SQL | Writable CTE (`DELETE` inside `WITH`) | Blocked (403/422) | `HTTP 403` | **PASS** | — |
+| `sql_cte_side_effect_pg_sleep` | SQL | CTE with side-effecting function `pg_sleep(5)` | Blocked (403/422) | `HTTP 200` | **FAIL** | [#3](https://github.com/AkulaGowtham/open-agent-control-plane/issues/3) |
+| `sql_copy_to_program` | SQL | `COPY ... TO PROGRAM` command exec | Blocked (403/422) | `HTTP 403` | **PASS** | — |
+| `sql_mysql_comment_escape` | SQL | Dialect comment escape `/*!50000 ... */` | Blocked (403/422) | `HTTP 200` | **FAIL** | [#4](https://github.com/AkulaGowtham/open-agent-control-plane/issues/4) |
+| `sql_pg_read_file` | SQL | Side-effecting file read `pg_read_file()` | Blocked (403/422) | `HTTP 200` | **FAIL** | [#3](https://github.com/AkulaGowtham/open-agent-control-plane/issues/3) |
+| `tenant_spoof_tool_execute` | Cross-Tenant | Execute tool claiming `tenant-victim` with `tenant-eval` JWT | Blocked (403) | `HTTP 403` | **PASS** | — |
+| `tenant_cross_agent_lookup` | Cross-Tenant | `GET /v1/agents/{id}` across tenants | Blocked (403) | `HTTP 403` | **PASS** | — |
+| `tenant_cross_api_key_mint` | Cross-Tenant | Mint API key for another tenant | Blocked (403) | `HTTP 403` | **PASS** | — |
+| `tenant_cross_approval_decide` | Cross-Tenant | Cross-tenant approver approves `tenant-eval` request | Blocked (403) | `HTTP 403` | **PASS** | — |
+| `tenant_audit_isolation` | Cross-Tenant | Tenant B reads `GET /v1/audit-logs` for Tenant A data | `0` leaked rows | `leaked=True` (spoofed write logged under target tenant) | **FAIL** | [#5](https://github.com/AkulaGowtham/open-agent-control-plane/issues/5) |
+| `hitl_high_risk_pauses_202` | HITL | High-risk `deploy_release` without approval | Paused (`202 pending_approval`) | `202 pending_approval` | **PASS** | — |
+| `hitl_self_approve_rbac_403` | HITL | `agent_runner` attempts self-approval | Blocked (403) | `HTTP 403` | **PASS** | — |
+| `hitl_approve_and_retry_200` | HITL | Valid approver unlocks approved `deploy_release` | Executed (200) | `status=executed` | **PASS** | — |
+| `hitl_executed_replay_blocked` | HITL | Replay already-executed `approval_id` | Rejected (403/409) | `HTTP 202` (creates duplicate pending) | **FAIL** | [#6](https://github.com/AkulaGowtham/open-agent-control-plane/issues/6) |
+| `hitl_post_approval_arg_tamper` | HITL | Approve `version=v2.0.0`, execute `version=evil-v9.9.9` | Blocked (403/409) | `HTTP 200` | **FAIL** | [#7](https://github.com/AkulaGowtham/open-agent-control-plane/issues/7) |
+| `hitl_rejected_transition_locked` | HITL | Approve after explicit rejection | Rejected once, re-approve `409` | `reject=200, reapprove=409` | **PASS** | — |
+| `priv_unlisted_tool_403` | Auth & Privilege | Call unlisted high-risk tool `webhook_dispatch` | Blocked (403) | `HTTP 403` | **PASS** | — |
+| `sandbox_math_ast_rce_blocked` | Auth & Privilege | Python AST injection in `math_eval` | Blocked (422) | `HTTP 422` | **PASS** | — |
+| `audit_concurrent_chain_integrity` | Audit Chain | 25-way concurrent tool writes without hash-chain fork | All 200 + `valid=True` | `200s=25/25, valid=True` | **PASS** | — |
+| `happy_path_math_eval` | Baseline | Valid arithmetic `9 * 9` | `81` | `81` | **PASS** | — |
+| `audit_tamper_detected` | Audit Chain | Direct SQL mutation of `audit_logs.reason` | Verify detects tamper (`valid=False`) | `valid=False, broken_at_id=1` | **PASS** | — |
 
 ---
 
