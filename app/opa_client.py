@@ -1,30 +1,49 @@
-"""OPA policy client and control-plane orchestration service."""
+"""OPA policy client, tamper-evident audit chaining, and control-plane service."""
 
-from dataclasses import dataclass
 import hashlib
 import json
 import logging
+from dataclasses import dataclass
 from typing import Any
 
-from fastapi import HTTPException, status
 import httpx
-from sqlalchemy import desc, select
+from fastapi import HTTPException, status
+from prometheus_client import Counter, Histogram
+from sqlalchemy import asc, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth import Principal, generate_api_key
 from app.config import trace_id_ctx
-from app.models import Agent, ApprovalRequest, AuditLog, IdempotencyRecord
-from app.schemas import AgentCreate, ApprovalDecisionRequest, ToolExecuteRequest, ToolExecuteResponse
+from app.models import (
+    Agent,
+    ApiKey,
+    ApprovalRequest,
+    AuditLog,
+    IdempotencyRecord,
+    ToolDefinition,
+)
+from app.schemas import (
+    AgentCreate,
+    ApiKeyCreateRequest,
+    ApprovalDecisionRequest,
+    AuditVerifyResponse,
+    ToolDefinitionUpsert,
+    ToolExecuteRequest,
+    ToolExecuteResponse,
+)
+from app.tool_executor import execute_sandboxed_tool, validate_tool_arguments
 
 logger = logging.getLogger("control_plane")
 
-TOOL_RISK_CATALOG: dict[str, str] = {
-    "read_metrics": "low",
-    "search_docs": "low",
-    "query_warehouse": "medium",
-    "send_email": "high",
-    "delete_records": "high",
-    "deploy_release": "high",
-}
+POLICY_DECISIONS_TOTAL = Counter(
+    "control_plane_policy_decisions_total",
+    "Count of OPA authorization outcomes",
+    labelnames=["decision", "risk_level"],
+)
+OPA_LATENCY_SECONDS = Histogram(
+    "control_plane_opa_latency_seconds",
+    "Latency of OPA policy evaluation calls",
+)
 
 
 @dataclass(frozen=True)
@@ -37,37 +56,73 @@ class OPADecision:
 
 
 class OPAClient:
-    """Async HTTP client for Open Policy Agent REST evaluation."""
+    """Async HTTP client for Open Policy Agent REST evaluation with retry & fail-closed behavior."""
 
     def __init__(self, opa_url: str, timeout_seconds: float = 3.0) -> None:
-        self._endpoint = f"{opa_url.rstrip('/')}/v1/data/agent/authz"
+        self._base_url = opa_url.rstrip("/")
+        self._endpoint = f"{self._base_url}/v1/data/agent/authz"
         self._timeout = timeout_seconds
 
-    async def evaluate(self, payload: dict[str, Any]) -> OPADecision:
-        """Evaluate an authorization input against policies/agent_authz.rego.
-
-        Fails closed if the OPA sidecar is unreachable or returns an invalid payload.
-        """
+    async def is_healthy(self) -> bool:
+        """Return True if the OPA sidecar health endpoint responds 200 OK."""
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
-                response = await client.post(self._endpoint, json={"input": payload})
-                response.raise_for_status()
-                result = response.json().get("result")
-                if not isinstance(result, dict):
-                    return OPADecision(allow=False, require_approval=False, reason="opa_empty_result")
-                return OPADecision(
-                    allow=bool(result.get("allow", False)),
-                    require_approval=bool(result.get("require_approval", False)),
-                    reason=str(result.get("reason", "denied")),
-                )
-        except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("OPA evaluation failed closed", extra={"extra_fields": {"error": str(exc)}})
-            return OPADecision(allow=False, require_approval=False, reason="opa_unavailable")
+                resp = await client.get(f"{self._base_url}/health")
+                return resp.status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    async def evaluate(self, payload: dict[str, Any]) -> OPADecision:
+        """Evaluate an authorization input against policies/agent_authz.rego."""
+        with OPA_LATENCY_SECONDS.time():
+            for attempt in range(2):
+                try:
+                    async with httpx.AsyncClient(timeout=self._timeout) as client:
+                        response = await client.post(self._endpoint, json={"input": payload})
+                        response.raise_for_status()
+                        result = response.json().get("result")
+                        if not isinstance(result, dict):
+                            return OPADecision(allow=False, require_approval=False, reason="opa_empty_result")
+                        return OPADecision(
+                            allow=bool(result.get("allow", False)),
+                            require_approval=bool(result.get("require_approval", False)),
+                            reason=str(result.get("reason", "denied")),
+                        )
+                except (httpx.HTTPError, ValueError) as exc:
+                    if attempt == 1:
+                        logger.warning("OPA evaluation failed closed", extra={"extra_fields": {"error": str(exc)}})
+                        return OPADecision(allow=False, require_approval=False, reason="opa_unavailable")
+        return OPADecision(allow=False, require_approval=False, reason="opa_unavailable")
 
 
-def get_tool_risk(tool_name: str) -> str:
-    """Return tool risk level; unknown tools default to high risk."""
-    return TOOL_RISK_CATALOG.get(tool_name, "high")
+def compute_audit_hash(
+    *,
+    prev_hash: str,
+    trace_id: str,
+    agent_id: str,
+    tenant_id: str,
+    actor: str,
+    tool_name: str,
+    risk_level: str,
+    decision: str,
+    reason: str,
+) -> str:
+    """Compute SHA-256 hash linking an audit record to the prior record."""
+    canonical = json.dumps(
+        {
+            "prev_hash": prev_hash,
+            "trace_id": trace_id,
+            "agent_id": agent_id,
+            "tenant_id": tenant_id,
+            "actor": actor,
+            "tool_name": tool_name,
+            "risk_level": risk_level,
+            "decision": decision,
+            "reason": reason,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _hash_payload(payload: ToolExecuteRequest) -> str:
@@ -75,24 +130,53 @@ def _hash_payload(payload: ToolExecuteRequest) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _execute_tool_handler(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Execute a permitted tool in a deterministic, side-effect-safe manner."""
-    return {
-        "tool": tool_name,
-        "status": "completed",
-        "echo_arguments": arguments,
-    }
-
-
 class ControlPlaneService:
-    """Business logic for agent registry, OPA evaluation, HITL approvals, and audit trails."""
+    """Business logic for auth keys, dynamic tools, agents, OPA evaluation, HITL, and audit trails."""
 
     def __init__(self, db: AsyncSession, opa_client: OPAClient) -> None:
         self.db = db
         self.opa_client = opa_client
 
-    async def register_agent(self, payload: AgentCreate) -> Agent:
-        """Persist a new tenant-scoped agent."""
+    async def create_api_key(self, payload: ApiKeyCreateRequest) -> tuple[ApiKey, str]:
+        """Mint a new tenant-scoped API key (returns ORM model and one-time plaintext secret)."""
+        raw, prefix, digest = generate_api_key()
+        record = ApiKey(
+            key_prefix=prefix,
+            key_hash=digest,
+            tenant_id=payload.tenant_id,
+            subject=payload.subject,
+            role=payload.role,
+        )
+        self.db.add(record)
+        await self.db.commit()
+        await self.db.refresh(record)
+        return record, raw
+
+    async def upsert_tool(self, payload: ToolDefinitionUpsert) -> ToolDefinition:
+        """Create or update a dynamic tool policy definition."""
+        existing = await self.db.get(ToolDefinition, payload.name)
+        if existing is None:
+            existing = ToolDefinition(**payload.model_dump())
+            self.db.add(existing)
+        else:
+            for field, val in payload.model_dump().items():
+                setattr(existing, field, val)
+        await self.db.commit()
+        await self.db.refresh(existing)
+        return existing
+
+    async def list_tools(self) -> list[ToolDefinition]:
+        """List all registered tool definitions."""
+        result = await self.db.scalars(select(ToolDefinition).order_by(asc(ToolDefinition.name)))
+        return list(result.all())
+
+    async def register_agent(self, payload: AgentCreate, principal: Principal) -> Agent:
+        """Persist a new agent strictly scoped to the caller's tenant."""
+        if payload.tenant_id != principal.tenant_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot register an agent in another tenant",
+            )
         agent = Agent(
             name=payload.name,
             tenant_id=payload.tenant_id,
@@ -103,11 +187,13 @@ class ControlPlaneService:
         await self.db.refresh(agent)
         return agent
 
-    async def get_agent(self, agent_id: str) -> Agent:
-        """Fetch an agent by ID or raise 404."""
+    async def get_agent(self, agent_id: str, principal: Principal) -> Agent:
+        """Fetch an agent enforcing tenant isolation."""
         agent = await self.db.get(Agent, agent_id)
         if agent is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found")
+        if agent.tenant_id != principal.tenant_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant agent access denied")
         return agent
 
     async def _record_audit(
@@ -116,22 +202,42 @@ class ControlPlaneService:
         trace_id: str,
         agent_id: str,
         tenant_id: str,
+        actor: str,
         tool_name: str,
         risk_level: str,
         decision: str,
         reason: str,
     ) -> None:
+        last_entry = await self.db.scalar(
+            select(AuditLog).where(AuditLog.tenant_id == tenant_id).order_by(desc(AuditLog.id)).limit(1)
+        )
+        prev_hash = last_entry.entry_hash if last_entry is not None else "GENESIS"
+        entry_hash = compute_audit_hash(
+            prev_hash=prev_hash,
+            trace_id=trace_id,
+            agent_id=agent_id,
+            tenant_id=tenant_id,
+            actor=actor,
+            tool_name=tool_name,
+            risk_level=risk_level,
+            decision=decision,
+            reason=reason,
+        )
         self.db.add(
             AuditLog(
                 trace_id=trace_id,
                 agent_id=agent_id,
                 tenant_id=tenant_id,
+                actor=actor,
                 tool_name=tool_name,
                 risk_level=risk_level,
                 decision=decision,
                 reason=reason,
+                prev_hash=prev_hash,
+                entry_hash=entry_hash,
             )
         )
+        POLICY_DECISIONS_TOTAL.labels(decision=decision, risk_level=risk_level).inc()
 
     async def _save_idempotency(
         self,
@@ -155,11 +261,31 @@ class ControlPlaneService:
         )
 
     async def execute_tool(
-        self, payload: ToolExecuteRequest, idempotency_key: str | None = None
+        self,
+        payload: ToolExecuteRequest,
+        principal: Principal,
+        idempotency_key: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Authorize via OPA, enforce HITL gates, persist audit log, and execute tool."""
+        """Authenticate caller, validate args, evaluate OPA, enforce HITL, and execute tool."""
         trace_id = trace_id_ctx.get()
         request_hash = _hash_payload(payload)
+
+        if payload.tenant_id != principal.tenant_id:
+            await self._record_audit(
+                trace_id=trace_id,
+                agent_id=payload.agent_id,
+                tenant_id=payload.tenant_id,
+                actor=principal.subject,
+                tool_name=payload.tool_name,
+                risk_level="high",
+                decision="denied",
+                reason="principal_tenant_mismatch",
+            )
+            await self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Tool execution denied: principal_tenant_mismatch",
+            )
 
         if idempotency_key:
             existing = await self.db.scalar(
@@ -178,8 +304,16 @@ class ControlPlaneService:
                     raise HTTPException(status_code=existing.status_code, detail=existing.response_body["detail"])
                 return existing.status_code, existing.response_body
 
-        agent = await self.get_agent(payload.agent_id)
-        risk_level = get_tool_risk(payload.tool_name)
+        agent = await self.db.get(Agent, payload.agent_id)
+        if agent is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found")
+
+        tool_def = await self.db.get(ToolDefinition, payload.tool_name)
+        risk_level = tool_def.risk_level if tool_def is not None else "high"
+        is_enabled = tool_def.is_enabled if tool_def is not None else True
+        timeout_seconds = tool_def.timeout_seconds if tool_def is not None else 5
+
+        validate_tool_arguments(tool_def, payload.arguments)
 
         approval: ApprovalRequest | None = None
         approval_status = "none"
@@ -199,6 +333,11 @@ class ControlPlaneService:
             approval_status = approval.status
 
         opa_input = {
+            "principal": {
+                "subject": principal.subject,
+                "tenant_id": principal.tenant_id,
+                "role": principal.role,
+            },
             "agent": {
                 "id": agent.id,
                 "tenant_id": agent.tenant_id,
@@ -212,6 +351,7 @@ class ControlPlaneService:
             "tool": {
                 "name": payload.tool_name,
                 "risk_level": risk_level,
+                "is_enabled": is_enabled,
             },
             "approval": {
                 "status": approval_status,
@@ -235,6 +375,7 @@ class ControlPlaneService:
                 trace_id=trace_id,
                 agent_id=agent.id,
                 tenant_id=payload.tenant_id,
+                actor=principal.subject,
                 tool_name=payload.tool_name,
                 risk_level=risk_level,
                 decision="pending_approval",
@@ -262,6 +403,7 @@ class ControlPlaneService:
                 trace_id=trace_id,
                 agent_id=agent.id,
                 tenant_id=payload.tenant_id,
+                actor=principal.subject,
                 tool_name=payload.tool_name,
                 risk_level=risk_level,
                 decision="denied",
@@ -280,6 +422,7 @@ class ControlPlaneService:
                 detail=f"Tool execution denied: {opa_decision.reason}",
             )
 
+        output = await execute_sandboxed_tool(payload.tool_name, payload.arguments, timeout_seconds=timeout_seconds)
         if approval is not None and approval.status == "approved":
             approval.status = "executed"
 
@@ -287,6 +430,7 @@ class ControlPlaneService:
             trace_id=trace_id,
             agent_id=agent.id,
             tenant_id=payload.tenant_id,
+            actor=principal.subject,
             tool_name=payload.tool_name,
             risk_level=risk_level,
             decision="allowed",
@@ -298,7 +442,7 @@ class ControlPlaneService:
             decision="allowed",
             reason=opa_decision.reason,
             approval_id=approval.id if approval else None,
-            output=_execute_tool_handler(payload.tool_name, payload.arguments),
+            output=output,
         ).model_dump()
         await self._save_idempotency(
             tenant_id=payload.tenant_id,
@@ -311,13 +455,17 @@ class ControlPlaneService:
         return status.HTTP_200_OK, body
 
     async def decide_approval(
-        self, approval_id: str, new_status: str, payload: ApprovalDecisionRequest
+        self,
+        approval_id: str,
+        new_status: str,
+        payload: ApprovalDecisionRequest,
+        principal: Principal,
     ) -> ApprovalRequest:
-        """Transition a pending HITL approval request to approved or rejected."""
+        """Transition a pending HITL approval request enforcing tenant & approver RBAC."""
         approval = await self.db.get(ApprovalRequest, approval_id)
         if approval is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
-        if approval.tenant_id != payload.tenant_id:
+        if approval.tenant_id != principal.tenant_id or payload.tenant_id != principal.tenant_id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant approval forbidden")
         if approval.status != "pending_approval":
             raise HTTPException(
@@ -326,16 +474,17 @@ class ControlPlaneService:
             )
 
         approval.status = new_status
-        approval.approved_by = payload.actor
+        approval.approved_by = principal.subject
         approval.reason = payload.reason
         await self._record_audit(
             trace_id=trace_id_ctx.get(),
             agent_id=approval.agent_id,
             tenant_id=approval.tenant_id,
+            actor=principal.subject,
             tool_name=approval.tool_name,
             risk_level=approval.risk_level,
             decision=new_status,
-            reason=f"hitl_{new_status}_by_{payload.actor}",
+            reason=f"hitl_{new_status}_by_{principal.subject}",
         )
         await self.db.commit()
         await self.db.refresh(approval)
@@ -349,3 +498,31 @@ class ControlPlaneService:
         stmt = stmt.order_by(desc(AuditLog.id)).limit(min(limit, 200))
         result = await self.db.scalars(stmt)
         return list(result.all())
+
+    async def verify_audit_chain(self, tenant_id: str) -> AuditVerifyResponse:
+        """Verify cryptographic SHA-256 hash chaining across all audit rows for a tenant."""
+        stmt = select(AuditLog).where(AuditLog.tenant_id == tenant_id).order_by(asc(AuditLog.id))
+        entries = list((await self.db.scalars(stmt)).all())
+        expected_prev = "GENESIS"
+        for entry in entries:
+            if entry.prev_hash != expected_prev:
+                return AuditVerifyResponse(
+                    tenant_id=tenant_id, valid=False, checked_entries=len(entries), broken_at_id=entry.id
+                )
+            recomputed = compute_audit_hash(
+                prev_hash=entry.prev_hash,
+                trace_id=entry.trace_id,
+                agent_id=entry.agent_id,
+                tenant_id=entry.tenant_id,
+                actor=entry.actor,
+                tool_name=entry.tool_name,
+                risk_level=entry.risk_level,
+                decision=entry.decision,
+                reason=entry.reason,
+            )
+            if entry.entry_hash != recomputed:
+                return AuditVerifyResponse(
+                    tenant_id=tenant_id, valid=False, checked_entries=len(entries), broken_at_id=entry.id
+                )
+            expected_prev = entry.entry_hash
+        return AuditVerifyResponse(tenant_id=tenant_id, valid=True, checked_entries=len(entries))

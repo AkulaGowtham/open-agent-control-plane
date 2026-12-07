@@ -1,14 +1,15 @@
-"""SQLAlchemy async ORM models for agents, approvals, idempotency, and audit logs."""
+"""SQLAlchemy async ORM models for agents, tools, API keys, approvals, idempotency, and hash-chained audit logs."""
 
-from datetime import datetime, timezone
 import uuid
-from sqlalchemy import Boolean, DateTime, Integer, JSON, String, Text, UniqueConstraint
+from datetime import UTC, datetime
+
+from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 def utc_now() -> datetime:
     """Return timezone-aware UTC timestamp."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class Base(DeclarativeBase):
@@ -24,6 +25,35 @@ class Agent(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     allowed_tools: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class ToolDefinition(Base):
+    """Dynamic tool metadata, risk classification, JSON Schema, and execution timeout."""
+
+    __tablename__ = "tool_definitions"
+
+    name: Mapped[str] = mapped_column(String(120), primary_key=True)
+    risk_level: Mapped[str] = mapped_column(String(32), nullable=False, default="high")
+    description: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    input_schema: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class ApiKey(Base):
+    """Hashed tenant-scoped API key for service-to-service authentication."""
+
+    __tablename__ = "api_keys"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: str(uuid.uuid4()))
+    key_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    subject: Mapped[str] = mapped_column(String(120), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
@@ -64,7 +94,7 @@ class IdempotencyRecord(Base):
 
 
 class AuditLog(Base):
-    """Immutable audit trail entry persisted on every policy evaluation."""
+    """Tamper-evident hash-chained audit trail entry persisted on every policy evaluation."""
 
     __tablename__ = "audit_logs"
 
@@ -72,8 +102,11 @@ class AuditLog(Base):
     trace_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     agent_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    actor: Mapped[str] = mapped_column(String(120), nullable=False)
     tool_name: Mapped[str] = mapped_column(String(120), nullable=False)
     risk_level: Mapped[str] = mapped_column(String(32), nullable=False)
     decision: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     reason: Mapped[str] = mapped_column(String(255), nullable=False)
+    prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    entry_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

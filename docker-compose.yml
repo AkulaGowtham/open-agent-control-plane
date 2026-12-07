@@ -13,6 +13,16 @@ services:
       timeout: 5s
       retries: 5
 
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   opa:
     image: openpolicyagent/opa:1.4.2-static
     command: ["run", "--server", "--addr", ":8181", "/policies"]
@@ -32,11 +42,15 @@ services:
       - .env.example
     environment:
       DATABASE_URL: postgresql+asyncpg://controlplane:controlplane@postgres:5432/controlplane
+      AUTO_CREATE_TABLES: "false"
       OPA_URL: http://opa:8181
+      REDIS_URL: redis://redis:6379/0
     ports:
       - "8000:8000"
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       opa:
         condition: service_started

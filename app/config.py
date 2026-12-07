@@ -1,13 +1,15 @@
 """Application configuration and structured JSON logging."""
 
-from contextvars import ContextVar
 import json
 import logging
-from datetime import datetime, timezone
+from contextvars import ContextVar
+from datetime import UTC, datetime
 from functools import lru_cache
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 trace_id_ctx: ContextVar[str] = ContextVar("trace_id", default="-")
+tenant_id_ctx: ContextVar[str] = ContextVar("tenant_id", default="-")
 
 
 class Settings(BaseSettings):
@@ -19,19 +21,27 @@ class Settings(BaseSettings):
     app_env: str = "development"
     log_level: str = "INFO"
     database_url: str = "sqlite+aiosqlite:///./control_plane.db"
+    auto_create_tables: bool = True
     opa_url: str = "http://localhost:8181"
     opa_timeout_seconds: float = 3.0
+    redis_url: str = ""
+    rate_limit_per_minute: int = 120
+    jwt_secret_key: str = "dev-only-jwt-secret-change-before-production-use"
+    jwt_algorithm: str = "HS256"
+    jwt_ttl_minutes: int = 60
+    bootstrap_admin_secret: str = "dev-only-bootstrap-secret-change-in-prod"
 
 
 class JsonLogFormatter(logging.Formatter):
-    """Formats log records as single-line JSON with correlation trace IDs."""
+    """Formats log records as single-line JSON with correlation trace and tenant IDs."""
 
     def format(self, record: logging.LogRecord) -> str:
         payload = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "trace_id": trace_id_ctx.get(),
+            "tenant_id": tenant_id_ctx.get(),
             "message": record.getMessage(),
         }
         if hasattr(record, "extra_fields") and isinstance(record.extra_fields, dict):
@@ -40,7 +50,7 @@ class JsonLogFormatter(logging.Formatter):
 
 
 def configure_logging(level: str = "INFO") -> logging.Logger:
-    """Configure root JSON logger."""
+    """Configure structured JSON logger."""
     logger = logging.getLogger("control_plane")
     logger.setLevel(level.upper())
     if not logger.handlers:
