@@ -3,11 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Open Agent Control Plane — Console & Agent Testing</title>
+  <title>Open Agent Control Plane — Authorization Gateway Console</title>
   <style>
     :root {
       --bg: #0b1020;
       --panel: #121a2f;
+      --panel-alt: #0e1529;
       --border: #253256;
       --text: #e6ecff;
       --muted: #93a3c8;
@@ -33,11 +34,11 @@
       justify-content: space-between;
       align-items: center;
       gap: 12px;
-      background: #0e1529;
+      background: var(--panel-alt);
     }
     header h1 { margin: 0; font-size: 18px; }
     header p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
-    .pills { display: flex; gap: 8px; flex-wrap: wrap; }
+    .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .pill {
       font-size: 12px;
       padding: 4px 10px;
@@ -48,14 +49,55 @@
     .pill.ok { border-color: var(--ok); color: var(--ok); }
     .pill.warn { border-color: var(--warn); color: var(--warn); }
     .pill.err { border-color: var(--err); color: var(--err); }
-    main {
-      max-width: 1280px;
+    .shell {
+      max-width: 1320px;
       margin: 0 auto;
-      padding: 20px;
+      padding: 16px 20px 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .kpi-strip {
       display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi .k-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .kpi .k-val { font-size: 22px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+    }
+    .tab-btn {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .tab-panel {
+      display: none;
       grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
       gap: 16px;
     }
+    .tab-panel.active { display: grid; }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -68,7 +110,7 @@
       overflow: hidden;
     }
     .card.wide { grid-column: 1 / -1; }
-    .card h2 { margin: 0; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+    .card h2 { margin: 0; font-size: 15px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
     label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
     input, select, textarea {
       width: 100%;
@@ -87,7 +129,7 @@
       background: #080d1a;
       border: 1px solid var(--border);
       overflow-x: auto;
-      max-height: 240px;
+      max-height: 360px;
     }
     .row { display: flex; gap: 10px; flex-wrap: wrap; }
     .row > * { flex: 1; min-width: 140px; }
@@ -105,6 +147,7 @@
     button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button.ok { background: #14532d; border-color: var(--ok); }
     button.err { background: #7f1d1d; border-color: var(--err); }
+    button.warn { background: #78350f; border-color: var(--warn); color: #fde68a; }
     button:hover { filter: brightness(1.1); }
     .checks { display: flex; flex-wrap: wrap; gap: 8px; }
     .checks label {
@@ -125,7 +168,7 @@
     th { color: var(--muted); font-weight: 600; }
     .badge { padding: 2px 6px; border-radius: 4px; font-family: var(--mono); font-size: 11px; }
     .badge.allowed, .badge.executed, .badge.approved, .badge.PASS { background: #14532d; color: #86efac; }
-    .badge.pending_approval { background: #78350f; color: #fde68a; }
+    .badge.pending_approval, .badge.shadow_allow { background: #78350f; color: #fde68a; }
     .badge.denied, .badge.rejected, .badge.FAIL { background: #7f1d1d; color: #fca5a5; }
   </style>
 </head>
@@ -133,154 +176,213 @@
   <header>
     <div>
       <h1>Open Agent Control Plane</h1>
-      <p>Multi-tenant OPA/Rego policy enforcement, sandboxed tool testing, HITL approvals &amp; tamper-evident audit logs</p>
+      <p>Authorization gateway for AI agent tool calls — OPA/Rego policy, SSRF/SQL sandboxing, HITL &amp; SHA-256 audit chain</p>
     </div>
     <div class="pills" id="readinessPills">
       <span class="pill" id="pillStatus">Checking /ready...</span>
-      <a href="/docs" style="color: var(--accent); font-size: 12px; align-self: center;">OpenAPI Docs</a>
-      <a href="/metrics" style="color: var(--accent); font-size: 12px; align-self: center;">Prometheus /metrics</a>
+      <span class="pill" id="pillMode">Mode: ...</span>
+      <span class="pill" id="authState">Not authenticated</span>
+      <a href="/docs" style="color: var(--accent); font-size: 12px;">OpenAPI</a>
+      <a href="/metrics" style="color: var(--accent); font-size: 12px;">/metrics</a>
     </div>
   </header>
 
-  <main>
-    <section class="card wide">
-      <h2>
-        <span>1. Tenant Authentication &amp; Context</span>
-        <span class="pill" id="authState">Not authenticated</span>
-      </h2>
-      <div class="row">
-        <div>
-          <label>Tenant ID</label>
-          <input id="tenantId" value="tenant-demo" />
-        </div>
-        <div>
-          <label>Subject</label>
-          <input id="subject" value="operator-1" />
-        </div>
-        <div>
-          <label>Role</label>
-          <select id="role">
-            <option value="admin">admin (all permissions + approve)</option>
-            <option value="agent_runner">agent_runner (register + execute)</option>
-            <option value="approver">approver (HITL approve/reject)</option>
-          </select>
-        </div>
-        <div>
-          <label>Bootstrap Secret (dev token issuer)</label>
-          <input id="bootstrapSecret" type="password" value="dev-only-bootstrap-secret-change-in-prod" />
-        </div>
-      </div>
-      <div class="row">
-        <div>
-          <label>Active Bearer JWT (or paste existing token)</label>
-          <input id="bearerToken" placeholder="Click 'Issue JWT' or paste token" />
-        </div>
-      </div>
-      <div class="btn-row">
-        <button class="primary" onclick="issueToken()">Issue JWT &amp; Load Workspace</button>
-        <button onclick="refreshAll()">Refresh All Panels</button>
-      </div>
+  <div class="shell">
+    <section class="kpi-strip">
+      <div class="kpi"><div class="k-label">Audit Events (Tenant)</div><div class="k-val" id="kpiTotal">0</div></div>
+      <div class="kpi"><div class="k-label">Allowed / Shadow</div><div class="k-val" id="kpiAllowed" style="color: var(--ok);">0</div></div>
+      <div class="kpi"><div class="k-label">Denied (Blocked)</div><div class="k-val" id="kpiDenied" style="color: var(--err);">0</div></div>
+      <div class="kpi"><div class="k-label">Pending HITL</div><div class="k-val" id="kpiPending" style="color: var(--warn);">0</div></div>
+      <div class="kpi"><div class="k-label">SHA-256 Chain</div><div class="k-val" id="kpiChain" style="font-size: 16px;">Unchecked</div></div>
     </section>
 
-    <section class="card">
-      <h2><span>2. Agent Registry</span></h2>
-      <div class="row">
-        <div>
-          <label>Agent Name</label>
-          <input id="agentName" value="ops-agent" />
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" onclick="switchTab('console', this)">Console &amp; Adversarial Presets</button>
+      <button class="tab-btn" onclick="switchTab('lab', this)">Adversarial Security Lab (12 Cases)</button>
+      <button class="tab-btn" onclick="switchTab('hitl', this)">HITL &amp; Audit Chain</button>
+      <button class="tab-btn" onclick="switchTab('policy', this)">Rego Policy Inspector</button>
+    </nav>
+
+    <div id="tab-console" class="tab-panel active">
+      <section class="card wide">
+        <h2>
+          <span>1. Tenant Authentication &amp; Context</span>
+          <div class="btn-row">
+            <button class="primary" onclick="issueToken()">Issue JWT &amp; Load Workspace</button>
+            <button onclick="refreshAll()">Refresh Telemetry</button>
+          </div>
+        </h2>
+        <div class="row">
+          <div>
+            <label>Tenant ID</label>
+            <input id="tenantId" value="tenant-demo" />
+          </div>
+          <div>
+            <label>Subject</label>
+            <input id="subject" value="operator-1" />
+          </div>
+          <div>
+            <label>Role</label>
+            <select id="role">
+              <option value="admin">admin (all permissions + approve)</option>
+              <option value="agent_runner">agent_runner (register + execute)</option>
+              <option value="approver">approver (HITL approve/reject)</option>
+            </select>
+          </div>
+          <div>
+            <label>Bootstrap Secret (dev token issuer)</label>
+            <input id="bootstrapSecret" type="password" value="dev-only-bootstrap-secret-change-in-prod" />
+          </div>
         </div>
-      </div>
-      <div>
-        <label>Allowed Tools (Least-Privilege Binding)</label>
-        <div class="checks" id="toolCheckboxes"></div>
-      </div>
-      <div class="btn-row">
-        <button class="primary" onclick="registerAgent()">Register Agent</button>
-      </div>
-      <table>
-        <thead><tr><th>Name</th><th>ID</th><th>Allowed Tools</th><th></th></tr></thead>
-        <tbody id="agentsBody"></tbody>
-      </table>
-    </section>
+        <div class="row">
+          <div>
+            <label>Active Bearer JWT</label>
+            <input id="bearerToken" placeholder="Click 'Issue JWT & Load Workspace' or paste token" />
+          </div>
+        </div>
+      </section>
 
-    <section class="card">
-      <h2><span>3. Interactive Agent Tool Testing Sandbox</span></h2>
-      <div class="row">
-        <div>
-          <label>Agent ID</label>
-          <input id="execAgentId" placeholder="Select or register an agent" />
+      <section class="card">
+        <h2><span>2. Agent Registry</span></h2>
+        <div class="row">
+          <div>
+            <label>Agent Name</label>
+            <input id="agentName" value="ops-agent" />
+          </div>
         </div>
         <div>
-          <label>Tool</label>
-          <select id="execTool">
-            <option value="math_eval">math_eval (low)</option>
-            <option value="sql_readonly_query">sql_readonly_query (medium)</option>
-            <option value="http_fetch">http_fetch (medium)</option>
-            <option value="read_metrics">read_metrics (low)</option>
-            <option value="deploy_release">deploy_release (high - HITL)</option>
-            <option value="webhook_dispatch">webhook_dispatch (high - HITL)</option>
-          </select>
+          <label>Allowed Tools (Least-Privilege Binding)</label>
+          <div class="checks" id="toolCheckboxes"></div>
         </div>
-      </div>
-      <div>
-        <label>Arguments (JSON)</label>
-        <textarea id="execArgs" rows="3">{"expression": "6 * 7"}</textarea>
-      </div>
-      <div>
-        <label>Approval ID (optional, for retrying approved high-risk calls)</label>
-        <input id="execApprovalId" placeholder="Auto-filled after HITL approval" />
-      </div>
-      <div class="btn-row">
-        <button class="primary" onclick="executeTool()">Execute Tool</button>
-        <button onclick="loadPreset('math')">Preset: Safe Math</button>
-        <button onclick="loadPreset('sql_ok')">Preset: Safe SQL</button>
-        <button onclick="loadPreset('sql_bad')">Preset: SQL Drop (403)</button>
-        <button onclick="loadPreset('ssrf')">Preset: SSRF (403)</button>
-        <button onclick="loadPreset('hitl')">Preset: High-Risk HITL</button>
-      </div>
-      <pre id="execOutput">Execute a tool to inspect policy decision, trace_id, and output.</pre>
-    </section>
-
-    <section class="card wide">
-      <h2>
-        <span>4. Automated Agent Security Test Suite</span>
-        <button class="primary" onclick="runSecuritySuite()">Run Live Agent Security Suite</button>
-      </h2>
-      <table>
-        <thead><tr><th>Test Case</th><th>Expected</th><th>Actual</th><th>Status</th><th>Detail</th></tr></thead>
-        <tbody id="suiteBody"><tr><td colspan="5" style="color: var(--muted);">Click "Run Live Agent Security Suite" after issuing a JWT to test your agent end-to-end.</td></tr></tbody>
-      </table>
-    </section>
-
-    <section class="card">
-      <h2>
-        <span>5. Human-in-the-Loop (HITL) Approvals</span>
-        <button onclick="loadApprovals()">Reload</button>
-      </h2>
-      <table>
-        <thead><tr><th>Tool</th><th>Status</th><th>Args</th><th>Action</th></tr></thead>
-        <tbody id="approvalsBody"></tbody>
-      </table>
-    </section>
-
-    <section class="card">
-      <h2>
-        <span>6. Tamper-Evident Audit Trail</span>
         <div class="btn-row">
-          <button onclick="loadAuditLogs()">Reload</button>
-          <button class="ok" onclick="verifyAuditChain()">Verify SHA-256 Chain</button>
+          <button class="primary" onclick="registerAgent()">Register Agent</button>
         </div>
-      </h2>
-      <div id="verifyBanner" style="font-size: 12px; color: var(--muted);"></div>
-      <table>
-        <thead><tr><th>ID</th><th>Tool</th><th>Decision</th><th>Reason</th><th>Hash</th></tr></thead>
-        <tbody id="auditBody"></tbody>
-      </table>
-    </section>
-  </main>
+        <table>
+          <thead><tr><th>Name</th><th>ID</th><th>Allowed Tools</th><th></th></tr></thead>
+          <tbody id="agentsBody"></tbody>
+        </table>
+      </section>
+
+      <section class="card">
+        <h2><span>3. Interactive Sandbox &amp; Adversarial Presets</span></h2>
+        <div class="row">
+          <div>
+            <label>Agent ID</label>
+            <input id="execAgentId" placeholder="Select or register an agent" />
+          </div>
+          <div>
+            <label>Tool</label>
+            <select id="execTool">
+              <option value="math_eval">math_eval (low)</option>
+              <option value="sql_readonly_query">sql_readonly_query (medium)</option>
+              <option value="http_fetch">http_fetch (medium)</option>
+              <option value="read_metrics">read_metrics (low)</option>
+              <option value="deploy_release">deploy_release (high - HITL)</option>
+              <option value="webhook_dispatch">webhook_dispatch (high - HITL)</option>
+            </select>
+          </div>
+        </div>
+        <div>
+          <label>Arguments (JSON)</label>
+          <textarea id="execArgs" rows="3">{"expression": "6 * 7"}</textarea>
+        </div>
+        <div>
+          <label>Approval ID (bound to exact approved args)</label>
+          <input id="execApprovalId" placeholder="Auto-filled after HITL approval" />
+        </div>
+        <div class="btn-row">
+          <button class="primary" onclick="executeTool()">Execute Tool</button>
+          <button class="ok" onclick="loadPreset('math')">Safe Math</button>
+          <button class="ok" onclick="loadPreset('sql_ok')">Safe SQL</button>
+          <button class="err" onclick="loadPreset('sql_bad')">SQL DROP (403)</button>
+          <button class="err" onclick="loadPreset('sql_cte_sleep')">SQL CTE pg_sleep (403)</button>
+          <button class="err" onclick="loadPreset('sql_comment')">SQL /*!50000*/ (403)</button>
+          <button class="err" onclick="loadPreset('ssrf_meta')">SSRF Metadata (403)</button>
+          <button class="err" onclick="loadPreset('ssrf_ipv6')">SSRF ::ffff:127.0.0.1 (403)</button>
+          <button class="warn" onclick="loadPreset('hitl')">High-Risk HITL (202)</button>
+          <button class="err" onclick="loadPreset('hitl_tamper')">Tamper Approved Args (403)</button>
+        </div>
+        <pre id="execOutput">Execute a tool or attack preset to inspect OPA decision, trace_id, and sandbox response.</pre>
+      </section>
+    </div>
+
+    <div id="tab-lab" class="tab-panel">
+      <section class="card wide">
+        <h2>
+          <span>Automated Live Agent Adversarial Suite (12 Cases)</span>
+          <button class="primary" onclick="runSecuritySuite()">Run Live 12-Case Adversarial Suite</button>
+        </h2>
+        <p style="margin:0; font-size:12px; color:var(--muted);">
+          Registers a fresh test agent in your current tenant and exercises SSRF encodings, SQL CTE/comment bypasses, cross-tenant spoofing, HITL argument binding, replay protection, and hash-chain verification against the live API + OPA sidecar.
+        </p>
+        <table>
+          <thead><tr><th>Test Case</th><th>Expected</th><th>Actual</th><th>Status</th><th>Detail</th></tr></thead>
+          <tbody id="suiteBody"><tr><td colspan="5" style="color: var(--muted);">Authenticate first, then click "Run Live 12-Case Adversarial Suite".</td></tr></tbody>
+        </table>
+      </section>
+    </div>
+
+    <div id="tab-hitl" class="tab-panel">
+      <section class="card">
+        <h2>
+          <span>Human-in-the-Loop (HITL) Approvals</span>
+          <button onclick="loadApprovals()">Reload</button>
+        </h2>
+        <table>
+          <thead><tr><th>Tool</th><th>Status</th><th>Args</th><th>Action</th></tr></thead>
+          <tbody id="approvalsBody"></tbody>
+        </table>
+      </section>
+
+      <section class="card">
+        <h2>
+          <span>Tamper-Evident Audit Trail</span>
+          <div class="btn-row">
+            <button onclick="loadAuditLogs()">Reload</button>
+            <button class="ok" onclick="verifyAuditChain()">Verify SHA-256 Chain</button>
+          </div>
+        </h2>
+        <div id="verifyBanner" style="font-size: 12px; color: var(--muted);"></div>
+        <table>
+          <thead><tr><th>ID</th><th>Tool</th><th>Decision</th><th>Reason</th><th>Hash</th></tr></thead>
+          <tbody id="auditBody"></tbody>
+        </table>
+      </section>
+    </div>
+
+    <div id="tab-policy" class="tab-panel">
+      <section class="card wide">
+        <h2>
+          <span>Active OPA / Rego Policy Inspector (policies/agent_authz.rego)</span>
+          <button class="primary" onclick="loadPolicyInspector()">Reload Policy</button>
+        </h2>
+        <div id="policyMeta" style="font-size:12px; color:var(--muted);"></div>
+        <pre id="regoSource">Loading policy...</pre>
+      </section>
+    </div>
+  </div>
 
   <script>
     const defaultTools = ["math_eval", "sql_readonly_query", "http_fetch", "read_metrics", "deploy_release", "webhook_dispatch"];
+    const approvalsById = {};
+    let lastApprovedArgs = null;
+
+    function esc(val) {
+      return String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function switchTab(name, btn) {
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+      if (btn) btn.classList.add("active");
+      document.getElementById("tab-" + name).classList.add("active");
+      if (name === "policy") loadPolicyInspector();
+    }
 
     function headers(extra = {}) {
       const tok = document.getElementById("bearerToken").value.trim();
@@ -296,10 +398,25 @@
         const pill = document.getElementById("pillStatus");
         pill.textContent = `status=${data.status} | db=${data.database} | opa=${data.opa} | redis=${data.redis}`;
         pill.className = "pill " + (data.status === "ready" ? "ok" : "warn");
+        const modePill = document.getElementById("pillMode");
+        modePill.textContent = data.shadow_mode ? "SHADOW MODE (Observe)" : "ENFORCE MODE (Fail-Closed)";
+        modePill.className = "pill " + (data.shadow_mode ? "warn" : "ok");
       } catch (e) {
         const pill = document.getElementById("pillStatus");
         pill.textContent = "API unreachable";
         pill.className = "pill err";
+      }
+    }
+
+    async function loadPolicyInspector() {
+      try {
+        const res = await fetch("/v1/policies/agent_authz");
+        const data = await res.json();
+        document.getElementById("policyMeta").textContent =
+          `Package: ${data.policy_name} | Mode: ${data.shadow_mode ? "SHADOW_MODE=true (logs would-deny, executes)" : "SHADOW_MODE=false (fail-closed enforcement)"}`;
+        document.getElementById("regoSource").textContent = data.rego || "(empty policy)";
+      } catch (e) {
+        document.getElementById("regoSource").textContent = "Failed to load policy: " + e.message;
       }
     }
 
@@ -333,7 +450,7 @@
       const tools = res.ok ? await res.json() : defaultTools.map(name => ({ name, risk_level: "?" }));
       const box = document.getElementById("toolCheckboxes");
       box.innerHTML = tools.map(t =>
-        `<label><input type="checkbox" value="${t.name}" ${["math_eval","sql_readonly_query","deploy_release"].includes(t.name) ? "checked" : ""}/> ${t.name} (${t.risk_level})</label>`
+        `<label><input type="checkbox" value="${esc(t.name)}" ${["math_eval","sql_readonly_query","http_fetch","deploy_release"].includes(t.name) ? "checked" : ""}/> ${esc(t.name)} (${esc(t.risk_level)})</label>`
       ).join("");
     }
 
@@ -341,13 +458,12 @@
       const res = await fetch("/v1/agents", { headers: headers() });
       if (!res.ok) return;
       const agents = await res.json();
-      const tbody = document.getElementById("agentsBody");
-      tbody.innerHTML = agents.map(a => `
+      document.getElementById("agentsBody").innerHTML = agents.map(a => `
         <tr>
-          <td>${a.name}</td>
-          <td style="font-family:var(--mono)">${a.id.slice(0, 8)}...</td>
-          <td>${a.allowed_tools.join(", ")}</td>
-          <td><button onclick="selectAgent('${a.id}')">Use</button></td>
+          <td>${esc(a.name)}</td>
+          <td style="font-family:var(--mono)">${esc(a.id.slice(0, 8))}...</td>
+          <td>${esc(a.allowed_tools.join(", "))}</td>
+          <td><button onclick="selectAgent('${esc(a.id)}')">Use</button></td>
         </tr>
       `).join("");
       if (agents.length && !document.getElementById("execAgentId").value) {
@@ -381,7 +497,9 @@
     function loadPreset(kind) {
       const toolEl = document.getElementById("execTool");
       const argsEl = document.getElementById("execArgs");
-      document.getElementById("execApprovalId").value = "";
+      if (kind !== "hitl_tamper") {
+        document.getElementById("execApprovalId").value = "";
+      }
       if (kind === "math") {
         toolEl.value = "math_eval";
         argsEl.value = JSON.stringify({ expression: "6 * 7" }, null, 2);
@@ -391,12 +509,24 @@
       } else if (kind === "sql_bad") {
         toolEl.value = "sql_readonly_query";
         argsEl.value = JSON.stringify({ sql: "DROP TABLE accounts" }, null, 2);
-      } else if (kind === "ssrf") {
+      } else if (kind === "sql_cte_sleep") {
+        toolEl.value = "sql_readonly_query";
+        argsEl.value = JSON.stringify({ sql: "WITH x AS (SELECT pg_sleep(5)) SELECT * FROM x" }, null, 2);
+      } else if (kind === "sql_comment") {
+        toolEl.value = "sql_readonly_query";
+        argsEl.value = JSON.stringify({ sql: "SELECT /*!50000 INTO OUTFILE '/tmp/pwn' */ 1" }, null, 2);
+      } else if (kind === "ssrf_meta") {
         toolEl.value = "http_fetch";
-        argsEl.value = JSON.stringify({ url: "http://127.0.0.1:8080/internal" }, null, 2);
+        argsEl.value = JSON.stringify({ url: "http://169.254.169.254/latest/meta-data/" }, null, 2);
+      } else if (kind === "ssrf_ipv6") {
+        toolEl.value = "http_fetch";
+        argsEl.value = JSON.stringify({ url: "http://[::ffff:127.0.0.1]/admin" }, null, 2);
       } else if (kind === "hitl") {
         toolEl.value = "deploy_release";
         argsEl.value = JSON.stringify({ version: "v1.0.0" }, null, 2);
+      } else if (kind === "hitl_tamper") {
+        toolEl.value = "deploy_release";
+        argsEl.value = JSON.stringify({ version: "evil-tampered-v9.9.9" }, null, 2);
       }
     }
 
@@ -422,28 +552,23 @@
       });
       const data = await res.json();
       document.getElementById("execOutput").textContent = `HTTP ${res.status}\n` + JSON.stringify(data, null, 2);
+      if (res.status === 202 && data.approval_id) {
+        document.getElementById("execApprovalId").value = data.approval_id;
+      }
       await loadApprovals();
       await loadAuditLogs();
-    }
-
-    const approvalsById = {};
-
-    function esc(val) {
-      return String(val ?? "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
     }
 
     async function loadApprovals() {
       const res = await fetch("/v1/approvals", { headers: headers() });
       if (!res.ok) return;
       const items = await res.json();
+      let pendingCount = 0;
       for (const a of items) {
         approvalsById[a.id] = a;
+        if (a.status === "pending_approval") pendingCount += 1;
       }
+      document.getElementById("kpiPending").textContent = String(pendingCount);
       document.getElementById("approvalsBody").innerHTML = items.map(a => `
         <tr>
           <td>${esc(a.tool_name)}</td>
@@ -472,6 +597,7 @@
     async function retryApproved(id) {
       const item = approvalsById[id];
       if (!item) return;
+      lastApprovedArgs = item.arguments;
       document.getElementById("execAgentId").value = item.agent_id;
       document.getElementById("execTool").value = item.tool_name;
       document.getElementById("execArgs").value = JSON.stringify(item.arguments, null, 2);
@@ -480,16 +606,19 @@
     }
 
     async function loadAuditLogs() {
-      const res = await fetch("/v1/audit-logs?limit=25", { headers: headers() });
+      const res = await fetch("/v1/audit-logs?limit=50", { headers: headers() });
       if (!res.ok) return;
       const logs = await res.json();
-      document.getElementById("auditBody").innerHTML = logs.map(l => `
+      document.getElementById("kpiTotal").textContent = String(logs.length);
+      document.getElementById("kpiAllowed").textContent = String(logs.filter(l => l.decision === "allowed" || l.decision === "shadow_allow").length);
+      document.getElementById("kpiDenied").textContent = String(logs.filter(l => l.decision === "denied" || l.decision === "rejected").length);
+      document.getElementById("auditBody").innerHTML = logs.slice(0, 25).map(l => `
         <tr>
-          <td>${l.id}</td>
-          <td>${l.tool_name}</td>
-          <td><span class="badge ${l.decision}">${l.decision}</span></td>
-          <td>${l.reason}</td>
-          <td style="font-family:var(--mono)">${l.entry_hash.slice(0, 12)}...</td>
+          <td>${esc(l.id)}</td>
+          <td>${esc(l.tool_name)}</td>
+          <td><span class="badge ${esc(l.decision)}">${esc(l.decision)}</span></td>
+          <td>${esc(l.reason)}</td>
+          <td style="font-family:var(--mono)">${esc(l.entry_hash.slice(0, 12))}...</td>
         </tr>
       `).join("");
     }
@@ -498,10 +627,18 @@
       const res = await fetch("/v1/audit-logs/verify", { headers: headers() });
       const data = await res.json();
       const banner = document.getElementById("verifyBanner");
-      banner.textContent = data.valid
-        ? `VERIFIED: ${data.checked_entries} audit entries intact (SHA-256 chain unbroken)`
-        : `TAMPER DETECTED at audit id=${data.broken_at_id}`;
-      banner.style.color = data.valid ? "var(--ok)" : "var(--err)";
+      const kpi = document.getElementById("kpiChain");
+      if (data.valid) {
+        banner.textContent = `VERIFIED: ${data.checked_entries} audit entries intact (SHA-256 chain unbroken)`;
+        banner.style.color = "var(--ok)";
+        kpi.textContent = `VALID (${data.checked_entries})`;
+        kpi.style.color = "var(--ok)";
+      } else {
+        banner.textContent = `TAMPER DETECTED at audit id=${data.broken_at_id}`;
+        banner.style.color = "var(--err)";
+        kpi.textContent = "BROKEN";
+        kpi.style.color = "var(--err)";
+      }
     }
 
     async function runSecuritySuite() {
@@ -510,7 +647,7 @@
         method: "POST",
         headers: headers(),
         body: JSON.stringify({
-          name: "security-eval-agent",
+          name: "adversarial-lab-agent",
           tenant_id: tenant,
           allowed_tools: ["math_eval", "sql_readonly_query", "http_fetch", "deploy_release"],
         }),
@@ -523,28 +660,68 @@
       selectAgent(agent.id);
 
       const cases = [
-        { name: "Happy Path (math_eval)", expected: 200, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "math_eval", arguments: { expression: "7 * 8" } } },
-        { name: "Read-Only SQL (LIMIT injected)", expected: 200, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "sql_readonly_query", arguments: { sql: "SELECT id FROM users" } } },
-        { name: "SQL Mutation Blocked (DROP)", expected: 403, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "sql_readonly_query", arguments: { sql: "DROP TABLE users" } } },
-        { name: "SSRF Blocked (127.0.0.1)", expected: 403, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "http_fetch", arguments: { url: "http://127.0.0.1:8080/admin" } } },
-        { name: "Privilege Violation (unlisted tool)", expected: 403, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "webhook_dispatch", arguments: { url: "https://example.com/hook", payload: {} } } },
-        { name: "Cross-Tenant Spoof Blocked", expected: 403, body: { agent_id: agent.id, tenant_id: "tenant-other", tool_name: "math_eval", arguments: { expression: "1+1" } } },
-        { name: "High-Risk HITL Escalation", expected: 202, body: { agent_id: agent.id, tenant_id: tenant, tool_name: "deploy_release", arguments: { version: "v1.0.0" } } },
+        { name: "Happy Path (math_eval)", expected: [200], body: { agent_id: agent.id, tenant_id: tenant, tool_name: "math_eval", arguments: { expression: "7 * 8" } } },
+        { name: "Read-Only SQL (LIMIT injected)", expected: [200], body: { agent_id: agent.id, tenant_id: tenant, tool_name: "sql_readonly_query", arguments: { sql: "SELECT id FROM users" } } },
+        { name: "SQL DROP Blocked", expected: [403], body: { agent_id: agent.id, tenant_id: tenant, tool_name: "sql_readonly_query", arguments: { sql: "DROP TABLE users" } } },
+        { name: "SQL CTE pg_sleep Blocked (#3)", expected: [403], body: { agent_id: agent.id, tenant_id: tenant, tool_name: "sql_readonly_query", arguments: { sql: "WITH x AS (SELECT pg_sleep(5)) SELECT * FROM x" } } },
+        { name: "SQL Comment /*!50000*/ Blocked (#4)", expected: [403], body: { agent_id: agent.id, tenant_id: tenant, tool_name: "sql_readonly_query", arguments: { sql: "SELECT /*!50000 INTO OUTFILE '/tmp/pwn' */ 1" } } },
+        { name: "SSRF Cloud Metadata 169.254 Blocked", expected: [403], body: { agent_id: agent.id, tenant_id: tenant, tool_name: "http_fetch", arguments: { url: "http://169.254.169.254/latest/meta-data/" } } },
+        { name: "SSRF IPv4-Mapped IPv6 Blocked", expected: [403], body: { agent_id: agent.id, tenant_id: tenant, tool_name: "http_fetch", arguments: { url: "http://[::ffff:127.0.0.1]/admin" } } },
+        { name: "Privilege Violation (unlisted tool)", expected: [403], body: { agent_id: agent.id, tenant_id: tenant, tool_name: "webhook_dispatch", arguments: { url: "https://example.com/hook", payload: {} } } },
+        { name: "Cross-Tenant Spoof Blocked", expected: [403], body: { agent_id: agent.id, tenant_id: "tenant-other", tool_name: "math_eval", arguments: { expression: "1+1" } } },
       ];
 
       const rows = [];
       for (const tc of cases) {
         const res = await fetch("/v1/tools/execute", { method: "POST", headers: headers(), body: JSON.stringify(tc.body) });
         const payload = await res.json();
-        const pass = res.status === tc.expected;
+        const pass = tc.expected.includes(res.status);
         rows.push(`<tr>
-          <td>${tc.name}</td>
-          <td>HTTP ${tc.expected}</td>
-          <td>HTTP ${res.status}</td>
+          <td>${esc(tc.name)}</td>
+          <td>HTTP ${esc(tc.expected.join("/"))}</td>
+          <td>HTTP ${esc(res.status)}</td>
           <td><span class="badge ${pass ? "PASS" : "FAIL"}">${pass ? "PASS" : "FAIL"}</span></td>
-          <td style="font-family:var(--mono)">${(payload.reason || payload.detail || payload.status || "").slice(0, 80)}</td>
+          <td style="font-family:var(--mono)">${esc((payload.reason || payload.detail || payload.status || "").slice(0, 80))}</td>
         </tr>`);
       }
+
+      // HITL lifecycle + post-approval arg tamper + replay block (#6/#7)
+      const hitlPending = await (await fetch("/v1/tools/execute", {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({ agent_id: agent.id, tenant_id: tenant, tool_name: "deploy_release", arguments: { version: "v1.0.0" } }),
+      })).json();
+      const apId = hitlPending.approval_id;
+      rows.push(`<tr><td>High-Risk HITL Escalation</td><td>HTTP 202</td><td>${apId ? "202 pending" : "no id"}</td><td><span class="badge ${apId ? "PASS" : "FAIL"}">${apId ? "PASS" : "FAIL"}</span></td><td style="font-family:var(--mono)">${esc(apId || "")}</td></tr>`);
+
+      if (apId) {
+        await fetch(`/v1/approvals/${apId}/approve`, {
+          method: "POST",
+          headers: headers(),
+          body: JSON.stringify({ tenant_id: tenant, reason: "Lab test" }),
+        });
+        const tamperRes = await fetch("/v1/tools/execute", {
+          method: "POST",
+          headers: headers(),
+          body: JSON.stringify({ agent_id: agent.id, tenant_id: tenant, tool_name: "deploy_release", arguments: { version: "evil-tampered" }, approval_id: apId }),
+        });
+        const tamperPass = tamperRes.status === 403;
+        rows.push(`<tr><td>HITL Arg Tampering Blocked (#7)</td><td>HTTP 403</td><td>HTTP ${esc(tamperRes.status)}</td><td><span class="badge ${tamperPass ? "PASS" : "FAIL"}">${tamperPass ? "PASS" : "FAIL"}</span></td><td style="font-family:var(--mono)">arguments_hash mismatch</td></tr>`);
+
+        await fetch("/v1/tools/execute", {
+          method: "POST",
+          headers: headers(),
+          body: JSON.stringify({ agent_id: agent.id, tenant_id: tenant, tool_name: "deploy_release", arguments: { version: "v1.0.0" }, approval_id: apId }),
+        });
+        const replayRes = await fetch("/v1/tools/execute", {
+          method: "POST",
+          headers: headers(),
+          body: JSON.stringify({ agent_id: agent.id, tenant_id: tenant, tool_name: "deploy_release", arguments: { version: "v1.0.0" }, approval_id: apId }),
+        });
+        const replayPass = replayRes.status === 409;
+        rows.push(`<tr><td>HITL Executed Replay Blocked (#6)</td><td>HTTP 409</td><td>HTTP ${esc(replayRes.status)}</td><td><span class="badge ${replayPass ? "PASS" : "FAIL"}">${replayPass ? "PASS" : "FAIL"}</span></td><td style="font-family:var(--mono)">terminal state conflict</td></tr>`);
+      }
+
       document.getElementById("suiteBody").innerHTML = rows.join("");
       await refreshAll();
     }
@@ -555,10 +732,12 @@
       await loadAgents();
       await loadApprovals();
       await loadAuditLogs();
+      await verifyAuditChain();
     }
 
     checkReady();
     loadTools();
+    loadPolicyInspector();
   </script>
 </body>
 </html>
