@@ -687,3 +687,31 @@ async def test_production_env_allows_startup_without_dev_jwt_and_blocks_token_mi
         monkeypatch.delenv("ENV", raising=False)
         monkeypatch.delenv("ALLOW_DEV_JWT", raising=False)
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_50_concurrent_audit_appends_maintain_hash_chain(client):
+    ac, _, _ = client
+    agent_id = await _register_agent(ac, "tenant-concurrent", ["math_eval"])
+    headers = _auth_headers("tenant-concurrent", role="agent_runner")
+
+    async def call_math(i: int):
+        return await ac.post(
+            "/v1/tools/execute",
+            json={
+                "agent_id": agent_id,
+                "tenant_id": "tenant-concurrent",
+                "tool_name": "math_eval",
+                "arguments": {"expression": f"{i} + 1"},
+            },
+            headers=headers,
+        )
+
+    responses = await asyncio.gather(*(call_math(i) for i in range(50)))
+    assert all(r.status_code == 200 for r in responses), [r.status_code for r in responses if r.status_code != 200]
+
+    verify = await ac.get("/v1/audit-logs/verify", headers=headers)
+    assert verify.status_code == 200
+    body = verify.json()
+    assert body["checked_entries"] == 50
+    assert body["valid"] is True, f"Audit chain forked: {body}"
