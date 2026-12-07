@@ -64,6 +64,8 @@
       display: flex;
       flex-direction: column;
       gap: 12px;
+      min-width: 0;
+      overflow: hidden;
     }
     .card.wide { grid-column: 1 / -1; }
     .card h2 { margin: 0; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
@@ -118,8 +120,8 @@
       cursor: pointer;
     }
     .checks input { width: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 12px; }
-    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); word-break: break-word; overflow-wrap: anywhere; }
     th { color: var(--muted); font-weight: 600; }
     .badge { padding: 2px 6px; border-radius: 4px; font-family: var(--mono); font-size: 11px; }
     .badge.allowed, .badge.executed, .badge.approved, .badge.PASS { background: #14532d; color: #86efac; }
@@ -424,18 +426,32 @@
       await loadAuditLogs();
     }
 
+    const approvalsById = {};
+
+    function esc(val) {
+      return String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     async function loadApprovals() {
       const res = await fetch("/v1/approvals", { headers: headers() });
       if (!res.ok) return;
       const items = await res.json();
+      for (const a of items) {
+        approvalsById[a.id] = a;
+      }
       document.getElementById("approvalsBody").innerHTML = items.map(a => `
         <tr>
-          <td>${a.tool_name}</td>
-          <td><span class="badge ${a.status}">${a.status}</span></td>
-          <td style="font-family:var(--mono)">${JSON.stringify(a.arguments)}</td>
+          <td>${esc(a.tool_name)}</td>
+          <td><span class="badge ${esc(a.status)}">${esc(a.status)}</span></td>
+          <td style="font-family:var(--mono)">${esc(JSON.stringify(a.arguments))}</td>
           <td class="btn-row">
-            ${a.status === "pending_approval" ? `<button class="ok" onclick="decideApproval('${a.id}','approve')">Approve</button><button class="err" onclick="decideApproval('${a.id}','reject')">Reject</button>` : ""}
-            ${a.status === "approved" ? `<button class="primary" onclick="retryApproved('${a.id}','${a.tool_name}',${JSON.stringify(JSON.stringify(a.arguments))})">Retry</button>` : ""}
+            ${a.status === "pending_approval" ? `<button class="ok" onclick="decideApproval('${esc(a.id)}','approve')">Approve</button><button class="err" onclick="decideApproval('${esc(a.id)}','reject')">Reject</button>` : ""}
+            ${a.status === "approved" ? `<button class="primary" onclick="retryApproved('${esc(a.id)}')">Retry</button>` : ""}
           </td>
         </tr>
       `).join("");
@@ -453,10 +469,13 @@
       await loadAuditLogs();
     }
 
-    async function retryApproved(id, toolName, argsJsonStr) {
-      document.getElementById("execTool").value = toolName;
-      document.getElementById("execArgs").value = JSON.stringify(JSON.parse(argsJsonStr), null, 2);
-      document.getElementById("execApprovalId").value = id;
+    async function retryApproved(id) {
+      const item = approvalsById[id];
+      if (!item) return;
+      document.getElementById("execAgentId").value = item.agent_id;
+      document.getElementById("execTool").value = item.tool_name;
+      document.getElementById("execArgs").value = JSON.stringify(item.arguments, null, 2);
+      document.getElementById("execApprovalId").value = item.id;
       await executeTool();
     }
 
