@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 import pytest_asyncio
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -23,6 +24,7 @@ from app.main import create_app
 from app.models import AuditLog, Base
 from app.opa_client import OPAClient, OPADecision
 from app.routes import get_opa_client
+from app.telemetry import configure_telemetry, parse_otlp_headers, shutdown_telemetry
 from app.tool_executor import seed_default_tools
 from benchmarks.agent_security_eval import run_security_eval
 from oacp_sdk import ControlPlaneClient, ControlPlaneDeniedError, PendingApprovalError
@@ -763,3 +765,64 @@ async def test_shadow_mode_logs_would_deny_without_blocking(client, monkeypatch)
     finally:
         monkeypatch.delenv("SHADOW_MODE", raising=False)
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_opentelemetry_spans_recorded_for_allow_and_deny(client):
+    assert parse_otlp_headers("Authorization=Basic abc123==, X-Env=prod") == {
+        "Authorization": "Basic abc123==",
+        "X-Env": "prod",
+    }
+
+    exporter = InMemorySpanExporter()
+    configure_telemetry(get_settings(), span_exporter=exporter)
+    try:
+        ac, _, _ = client
+        agent_id = await _register_agent(ac, "tenant-otel", ["math_eval"])
+        headers = _auth_headers("tenant-otel", role="agent_runner")
+
+        ok = await ac.post(
+            "/v1/tools/execute",
+            json={
+                "agent_id": agent_id,
+                "tenant_id": "tenant-otel",
+                "tool_name": "math_eval",
+                "arguments": {"expression": "8 * 5"},
+            },
+            headers=headers,
+        )
+        assert ok.status_code == 200
+
+        denied = await ac.post(
+            "/v1/tools/execute",
+            json={
+                "agent_id": agent_id,
+                "tenant_id": "tenant-otel",
+                "tool_name": "webhook_dispatch",
+                "arguments": {"url": "https://example.com/hook", "payload": {}},
+            },
+            headers=headers,
+        )
+        assert denied.status_code == 403
+
+        spans = exporter.get_finished_spans()
+        names = [s.name for s in spans]
+        assert "oacp.http.request" in names
+        assert "oacp.tools.execute" in names
+        assert "oacp.opa.evaluate" in names
+        assert "oacp.sandbox.execute" in names
+        assert "oacp.audit.append" in names
+
+        tool_exec_spans = [s for s in spans if s.name == "oacp.tools.execute"]
+        assert len(tool_exec_spans) == 2
+        assert tool_exec_spans[0].attributes["openinference.span.kind"] == "AGENT"
+        assert tool_exec_spans[0].attributes["oacp.tenant_id"] == "tenant-otel"
+        assert tool_exec_spans[0].attributes["oacp.decision"] == "allowed"
+
+        opa_spans = [s for s in spans if s.name == "oacp.opa.evaluate"]
+        assert opa_spans[0].attributes["openinference.span.kind"] == "GUARDRAIL"
+        assert opa_spans[1].attributes["opa.allow"] is False
+        assert opa_spans[1].attributes["opa.reason"] == "tool_not_in_allowed_tools"
+    finally:
+        shutdown_telemetry()
+        exporter.clear()

@@ -154,6 +154,24 @@ Measured locally against live single-worker `uvicorn` + live `opa` (`OPA_TIMEOUT
 
 ---
 
+## OpenTelemetry Tracing (Arize Phoenix / Langfuse)
+
+`open-agent-control-plane` exports OpenTelemetry `OTLP/HTTP` spans (`oacp.http.request`, `oacp.tools.execute`, `oacp.opa.evaluate`, `oacp.sandbox.execute`, `oacp.audit.append`) tagged with OpenInference span kinds (`AGENT`, `GUARDRAIL`, `TOOL`, `CHAIN`).
+
+- **Arize Phoenix (Docker Compose profile):**
+  ```bash
+  OTEL_ENABLED=true docker compose --profile observability up -d
+  # Phoenix UI: http://localhost:6006
+  ```
+- **Langfuse (OTLP HTTP endpoint):**
+  ```bash
+  OTEL_ENABLED=true
+  OTEL_EXPORTER_OTLP_ENDPOINT=https://cloud.langfuse.com/api/public/otel/v1/traces
+  OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(pk:sk)>"
+  ```
+
+---
+
 ## Local Development, OPA Policy Tests & `pytest`
 
 ```bash

@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 from fastapi import HTTPException, status
+from opentelemetry.trace import Span, Status, StatusCode
 from prometheus_client import Counter, Histogram
 from sqlalchemy import asc, desc, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +37,7 @@ from app.schemas import (
     ToolExecuteRequest,
     ToolExecuteResponse,
 )
+from app.telemetry import get_tracer
 from app.tool_executor import execute_sandboxed_tool, validate_tool_arguments
 
 logger = logging.getLogger("control_plane")
@@ -250,23 +252,19 @@ class ControlPlaneService:
         decision: str,
         reason: str,
     ) -> None:
-        last_entry = await self.db.scalar(
-            select(AuditLog).where(AuditLog.tenant_id == tenant_id).order_by(desc(AuditLog.id)).limit(1)
-        )
-        prev_hash = last_entry.entry_hash if last_entry is not None else "GENESIS"
-        entry_hash = compute_audit_hash(
-            prev_hash=prev_hash,
-            trace_id=trace_id,
-            agent_id=agent_id,
-            tenant_id=tenant_id,
-            actor=actor,
-            tool_name=tool_name,
-            risk_level=risk_level,
-            decision=decision,
-            reason=reason,
-        )
-        self.db.add(
-            AuditLog(
+        with get_tracer().start_as_current_span("oacp.audit.append") as audit_span:
+            audit_span.set_attribute("openinference.span.kind", "CHAIN")
+            audit_span.set_attribute("oacp.tenant_id", tenant_id)
+            audit_span.set_attribute("oacp.agent_id", agent_id)
+            audit_span.set_attribute("oacp.tool_name", tool_name)
+            audit_span.set_attribute("oacp.decision", decision)
+            audit_span.set_attribute("oacp.reason", reason)
+            last_entry = await self.db.scalar(
+                select(AuditLog).where(AuditLog.tenant_id == tenant_id).order_by(desc(AuditLog.id)).limit(1)
+            )
+            prev_hash = last_entry.entry_hash if last_entry is not None else "GENESIS"
+            entry_hash = compute_audit_hash(
+                prev_hash=prev_hash,
                 trace_id=trace_id,
                 agent_id=agent_id,
                 tenant_id=tenant_id,
@@ -275,12 +273,24 @@ class ControlPlaneService:
                 risk_level=risk_level,
                 decision=decision,
                 reason=reason,
-                prev_hash=prev_hash,
-                entry_hash=entry_hash,
             )
-        )
-        await self.db.flush()
-        POLICY_DECISIONS_TOTAL.labels(decision=decision, risk_level=risk_level).inc()
+            self.db.add(
+                AuditLog(
+                    trace_id=trace_id,
+                    agent_id=agent_id,
+                    tenant_id=tenant_id,
+                    actor=actor,
+                    tool_name=tool_name,
+                    risk_level=risk_level,
+                    decision=decision,
+                    reason=reason,
+                    prev_hash=prev_hash,
+                    entry_hash=entry_hash,
+                )
+            )
+            await self.db.flush()
+            audit_span.set_attribute("oacp.entry_hash_prefix", entry_hash[:12])
+            POLICY_DECISIONS_TOTAL.labels(decision=decision, risk_level=risk_level).inc()
 
     @asynccontextmanager
     async def _serialized_audit_tx(self, tenant_id: str) -> AsyncIterator[None]:
@@ -330,6 +340,26 @@ class ControlPlaneService:
         idempotency_key: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Authenticate caller, validate args, evaluate OPA, enforce HITL, and execute tool."""
+        with get_tracer().start_as_current_span("oacp.tools.execute") as span:
+            span.set_attribute("openinference.span.kind", "AGENT")
+            span.set_attribute("oacp.tenant_id", payload.tenant_id)
+            span.set_attribute("oacp.agent_id", payload.agent_id)
+            span.set_attribute("oacp.tool_name", payload.tool_name)
+            span.set_attribute("oacp.shadow_mode", self.shadow_mode)
+            try:
+                return await self._execute_tool_impl(payload, principal, idempotency_key, span)
+            except HTTPException as exc:
+                span.set_attribute("http.status_code", exc.status_code)
+                span.set_status(Status(StatusCode.ERROR, str(exc.detail)))
+                raise
+
+    async def _execute_tool_impl(
+        self,
+        payload: ToolExecuteRequest,
+        principal: Principal,
+        idempotency_key: str | None,
+        span: Span,
+    ) -> tuple[int, dict[str, Any]]:
         trace_id = trace_id_ctx.get()
         request_hash = _hash_payload(payload)
 
@@ -470,7 +500,17 @@ class ControlPlaneService:
                 "status": approval_status,
             },
         }
-        opa_decision = await self.opa_client.evaluate(opa_input)
+        with get_tracer().start_as_current_span("oacp.opa.evaluate") as opa_span:
+            opa_span.set_attribute("openinference.span.kind", "GUARDRAIL")
+            opa_span.set_attribute("oacp.tenant_id", payload.tenant_id)
+            opa_span.set_attribute("oacp.tool_name", payload.tool_name)
+            opa_span.set_attribute("oacp.risk_level", risk_level)
+            opa_decision = await self.opa_client.evaluate(opa_input)
+            opa_span.set_attribute("opa.allow", opa_decision.allow)
+            opa_span.set_attribute("opa.require_approval", opa_decision.require_approval)
+            opa_span.set_attribute("opa.reason", opa_decision.reason)
+            if not opa_decision.allow and not opa_decision.require_approval:
+                opa_span.set_status(Status(StatusCode.ERROR, opa_decision.reason))
 
         audit_decision = "allowed"
         audit_reason = opa_decision.reason
@@ -557,7 +597,16 @@ class ControlPlaneService:
                     detail=f"Tool execution denied: {opa_decision.reason}",
                 )
 
-        output = await execute_sandboxed_tool(payload.tool_name, payload.arguments, timeout_seconds=timeout_seconds)
+        with get_tracer().start_as_current_span("oacp.sandbox.execute") as tool_span:
+            tool_span.set_attribute("openinference.span.kind", "TOOL")
+            tool_span.set_attribute("tool.name", payload.tool_name)
+            tool_span.set_attribute("oacp.timeout_seconds", timeout_seconds)
+            output = await execute_sandboxed_tool(
+                payload.tool_name, payload.arguments, timeout_seconds=timeout_seconds
+            )
+        span.set_attribute("oacp.decision", audit_decision)
+        span.set_attribute("oacp.reason", audit_reason)
+        span.set_attribute("oacp.risk_level", risk_level)
         async with self._serialized_audit_tx(payload.tenant_id):
             if payload.approval_id:
                 current_approval = await self.db.get(ApprovalRequest, payload.approval_id)

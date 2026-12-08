@@ -32,6 +32,22 @@ class Settings(BaseSettings):
         default=False,
         validation_alias=AliasChoices("SHADOW_MODE", "shadow_mode"),
     )
+    otel_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("OTEL_ENABLED", "otel_enabled"),
+    )
+    otel_service_name: str = Field(
+        default="open-agent-control-plane",
+        validation_alias=AliasChoices("OTEL_SERVICE_NAME", "otel_service_name"),
+    )
+    otel_exporter_otlp_endpoint: str = Field(
+        default="http://localhost:6006/v1/traces",
+        validation_alias=AliasChoices("OTEL_EXPORTER_OTLP_ENDPOINT", "otel_exporter_otlp_endpoint"),
+    )
+    otel_exporter_otlp_headers: str = Field(
+        default="",
+        validation_alias=AliasChoices("OTEL_EXPORTER_OTLP_HEADERS", "otel_exporter_otlp_headers"),
+    )
     log_level: str = "INFO"
     database_url: str = "sqlite+aiosqlite:///./control_plane.db"
     auto_create_tables: bool = True
